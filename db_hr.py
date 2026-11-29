@@ -4974,6 +4974,81 @@ def _apply_loan_cash_to_installments(conn, loan_id, amount, rec_date, doc_no) ->
     return applied
 
 
+def apply_paid_payroll_loan_recoveries_to_master(employee_id) -> dict:
+    """Attach loan already deducted on *paid* salary to the loan master.
+
+    Cash recovery unhooks draft payroll installments, then remaining outstanding
+    can be put back on the same sheet and paid. GL 100180 is credited at pay
+    time, but LON-0003 is not reduced. This applies those paid ``loan_recovery``
+    amounts onto the loan (installments + outstanding) with no new cash/GL.
+    Idempotent: skips the portion already linked to that payroll_id.
+    """
+    from database import get_connection
+
+    eid = int(employee_id)
+    applied = []
+    with get_connection() as conn:
+        apply_hr(conn, __import__("database"))
+        rows = conn.execute(
+            """SELECT pr.id AS payroll_id, pr.document_no, pr.run_date,
+                      pr.payroll_month, pr.payroll_year,
+                      pl.loan_recovery, pl.paid_date, pl.paid_status
+               FROM payroll_lines pl
+               JOIN payroll_runs pr ON pr.id=pl.payroll_id
+               WHERE pl.employee_id=?
+                 AND COALESCE(pl.paid_status,'')='paid'
+                 AND COALESCE(pl.loan_recovery,0) > 0.009
+               ORDER BY pr.payroll_year, pr.payroll_month, pr.id""",
+            (eid,),
+        ).fetchall()
+        for row in rows:
+            r = dict(row)
+            pid = int(r["payroll_id"])
+            want = round(float(r.get("loan_recovery") or 0), 2)
+            already = round(float(conn.execute(
+                """SELECT COALESCE(SUM(li.amount),0)
+                   FROM loan_installments li
+                   JOIN employee_loans l ON l.id=li.loan_id
+                   WHERE l.employee_id=? AND li.payroll_id=?
+                     AND COALESCE(li.recovered,0)=1""",
+                (eid, pid),
+            ).fetchone()[0] or 0), 2)
+            gap = round(want - already, 2)
+            if gap <= 0.009:
+                applied.append({
+                    "payroll": r.get("document_no"),
+                    "payroll_id": pid,
+                    "requested": want,
+                    "already_on_loan": already,
+                    "applied": 0.0,
+                })
+                continue
+            due = str(r.get("paid_date") or r.get("run_date") or "")[:10]
+            got = round(_recover_loans_capped(conn, eid, pid, due, target_amount=gap), 2)
+            applied.append({
+                "payroll": r.get("document_no"),
+                "payroll_id": pid,
+                "requested": want,
+                "already_on_loan": already,
+                "applied": got,
+            })
+        out_loan = _effective_loan_outstanding(conn, eid)
+        loans = []
+        for ln in conn.execute(
+            """SELECT document_no, amount, recovered_amount, outstanding_amount, status
+               FROM employee_loans WHERE employee_id=? ORDER BY id""",
+            (eid,),
+        ):
+            loans.append(dict(ln))
+    return {
+        "employee_id": eid,
+        "lines": applied,
+        "applied_total": round(sum(float(x.get("applied") or 0) for x in applied), 2),
+        "loan_outstanding": out_loan,
+        "loans": loans,
+    }
+
+
 def _sync_open_draft_loan_recoveries(conn, employee_id):
     """Refresh Loan column on every unpaid draft payroll after cash recovery."""
     rows = conn.execute(
