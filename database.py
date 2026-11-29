@@ -3432,7 +3432,7 @@ def _cash_advance_return_receipt_exclude_sql():
     document_no (``CR-*``) and ``CAS-*`` reference — both are unique across books.
     """
     return (
-        " AND reference_no NOT GLOB 'CAS-*' "
+        " AND COALESCE(reference_no,'') NOT GLOB 'CAS-*' "
         " AND COALESCE(document_no,'') NOT IN ("
         "SELECT cash_doc_no FROM cash_advance_settlements "
         "WHERE cash_doc_no IS NOT NULL AND cash_doc_no != '' "
@@ -5259,7 +5259,8 @@ def _opening_summary_row(opening: float, from_date=None, kind: str = "customer")
 def net_dual_role_party_balances(conn=None):
     """Net Customer↔Supplier exposure when the same party code exists in both masters.
 
-    Both books use signed balances (+Dr / −Cr). Dual-role net = customer + supplier.
+    Uses reconstructed party ledgers (not stale current_balance). Dual-role net = customer + supplier.
+    Both books use signed balances (+Dr / −Cr).
     Returns dict:
       receivables: [{code, name, balance, credit_limit, phone, dual_role}]  # net Dr only
       payables: [{code, name, balance, phone, dual_role}]  # positive payable amount (net Cr)
@@ -5268,12 +5269,15 @@ def net_dual_role_party_balances(conn=None):
     EPS = 0.005
 
     def _run(c):
+        from datetime import date as _date
+
+        as_of = str(_date.today())
         customers = rows_to_list(c.execute(
-            """SELECT id, code, name, phone, credit_limit, current_balance
+            """SELECT id, code, name, phone, credit_limit, opening_balance, current_balance
                FROM customers WHERE is_active=1"""
         ).fetchall())
         suppliers = rows_to_list(c.execute(
-            """SELECT id, code, name, phone, current_balance
+            """SELECT id, code, name, phone, opening_balance, current_balance
                FROM suppliers WHERE is_active=1"""
         ).fetchall())
         sup_by_code = {}
@@ -5287,11 +5291,16 @@ def net_dual_role_party_balances(conn=None):
 
         for cust in customers:
             key = (cust.get("code") or "").strip().upper()
-            cbal = float(cust.get("current_balance") or 0)
+            cbal = _party_ledger_closing_as_of(
+                c, "customer", int(cust["id"]), as_of, float(cust.get("opening_balance") or 0),
+            )
             linked = sup_by_code.get(key) if key else None
             if linked:
                 used_sup_codes.add(key)
-                net = cbal + float(linked.get("current_balance") or 0)
+                sbal = _party_ledger_closing_as_of(
+                    c, "supplier", int(linked["id"]), as_of, float(linked.get("opening_balance") or 0),
+                )
+                net = cbal + sbal
                 dual = True
                 name = cust.get("name") or linked.get("name")
                 phone = cust.get("phone") or linked.get("phone")
@@ -5322,7 +5331,9 @@ def net_dual_role_party_balances(conn=None):
             key = (sup.get("code") or "").strip().upper()
             if key and key in used_sup_codes:
                 continue
-            sbal = float(sup.get("current_balance") or 0)
+            sbal = _party_ledger_closing_as_of(
+                c, "supplier", int(sup["id"]), as_of, float(sup.get("opening_balance") or 0),
+            )
             if sbal < -EPS:
                 payables.append({
                     "code": sup.get("code"),

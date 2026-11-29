@@ -2201,25 +2201,50 @@ def search_gate_passes(q=None, pass_type=None, from_date=None, to_date=None, sta
 
 
 # ---------- Dashboard v2 ----------
+def _cash_coa_opening(conn) -> float:
+    """Opening of live CASH A/C (000000), not the unused legacy 1000 seed."""
+    row = None
+    for code in ("000000", "100000", "1000"):
+        row = conn.execute(
+            "SELECT COALESCE(opening_balance,0) FROM chart_of_accounts "
+            "WHERE code=? AND COALESCE(is_active,1)=1",
+            (code,),
+        ).fetchone()
+        if row:
+            break
+    if not row:
+        row = conn.execute(
+            """SELECT COALESCE(opening_balance,0) FROM chart_of_accounts
+               WHERE COALESCE(is_active,1)=1
+                 AND (UPPER(name)='CASH A/C' OR UPPER(name) LIKE '%CASH%HAND%')
+               ORDER BY code LIMIT 1"""
+        ).fetchone()
+    return float(row[0] if row else 0)
+
+
 def _cash_balance_as_of(conn, as_of_date):
-    """Cash book balance including COA opening (code 1000) through as_of_date."""
-    coa = conn.execute(
-        "SELECT COALESCE(opening_balance,0) FROM chart_of_accounts WHERE code='1000'"
-    ).fetchone()
-    base = float(coa[0] if coa else 0)
-    rec = conn.execute(
-        "SELECT COALESCE(SUM(amount),0) FROM cash_receipts WHERE receipt_date<=?", (as_of_date,)
-    ).fetchone()[0]
-    pay = conn.execute(
-        "SELECT COALESCE(SUM(amount),0) FROM cash_payments WHERE payment_date<=?", (as_of_date,)
-    ).fetchone()[0]
+    """Cash Book closing through as_of_date (same formula as Cash Book Daily Book)."""
+    from database import cash_book_payments_sum, cash_book_receipts_sum
+
+    base = _cash_coa_opening(conn)
+    rec = cash_book_receipts_sum(conn, to_date=as_of_date)
+    pay = cash_book_payments_sum(conn, to_date=as_of_date)
     return base + float(rec) - float(pay)
 
 
+_BANK_COA_WHERE = """
+    COALESCE(is_active,1)=1 AND (
+        code IN ('100068','100314','100740','100959')
+        OR (UPPER(name) LIKE '%BANK%' AND UPPER(name) NOT LIKE '%CHARGE%'
+            AND UPPER(name) NOT LIKE '%FED%')
+    )
+"""
+
+
 def _bank_balance_as_of(conn, as_of_date):
-    """Combined bank balance (11xx COA opening + bank receipts/payments) through as_of_date."""
+    """Combined Bank Book closing through as_of_date (Habib / Alfalah / UBL / …)."""
     coa = conn.execute(
-        "SELECT COALESCE(SUM(opening_balance),0) FROM chart_of_accounts WHERE code LIKE '11%'"
+        f"SELECT COALESCE(SUM(opening_balance),0) FROM chart_of_accounts WHERE {_BANK_COA_WHERE}"
     ).fetchone()
     base = float(coa[0] if coa else 0)
     rec = conn.execute(
@@ -2294,8 +2319,12 @@ def get_dashboard_stats_v2():
         stats["party_exposure_netted"] = True
         stk = _product_stock_join("p")
         sc = _product_stock_sql("p")
+        unit_cost = """COALESCE((
+            SELECT wac.avg_cost FROM warehouse_product_avg_cost wac
+            WHERE wac.product_id = p.id ORDER BY wac.warehouse_id LIMIT 1
+        ), p.purchase_price, 0)"""
         stats["stock_value"] = float(conn.execute(
-            f"SELECT COALESCE(SUM({sc} * p.purchase_price),0) FROM products p {stk} WHERE p.is_active=1"
+            f"SELECT COALESCE(SUM({sc} * ({unit_cost})),0) FROM products p {stk} WHERE p.is_active=1"
         ).fetchone()[0])
         stats["production_value"] = float(conn.execute(
             """SELECT COALESCE(SUM(pl.quantity * po.cost_per_unit),0)

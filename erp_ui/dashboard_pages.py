@@ -105,18 +105,18 @@ def page_business_overview():
     section_header("Liquidity & Working Capital")
     r2 = st.columns(5)
     with r2[0]:
-        _kpi_card("Cash in Hand", fmt_money(stats.get("cash_balance", 0)), "Including opening", BLUE, "💵")
+        _kpi_card("Cash in Hand", fmt_money(stats.get("cash_balance", 0)), "Cash Book closing", BLUE, "💵")
     with r2[1]:
-        _kpi_card("Bank Balance", fmt_money(stats.get("bank_balance", 0)), "All bank accounts", RED, "🏦")
+        _kpi_card("Bank Balance", fmt_money(stats.get("bank_balance", 0)), "All bank accounts (Bank Book)", RED, "🏦")
     with r2[2]:
         _kpi_card("Total Liquid", fmt_money(stats.get("liquid_balance", 0)), "Cash + Bank", BLUE, "💰")
     with r2[3]:
-        _kpi_card("Receivables", fmt_money(stats.get("receivables", 0)), f"{stats.get('customers', 0)} active customers", RED, "📥")
+        _kpi_card("Receivables", fmt_money(stats.get("receivables", 0)), f"{stats.get('customers', 0)} active customers · ledger", RED, "📥")
         if _can(user, "Customer Outstanding"):
             if st.button("Party-wise →", key="dash_recv_detail", use_container_width=True):
                 request_nav("Reports", "Customer Outstanding")
     with r2[4]:
-        _kpi_card("Payables", fmt_money(stats.get("payables", 0)), f"{stats.get('suppliers', 0)} active suppliers", BLUE, "📤")
+        _kpi_card("Payables", fmt_money(stats.get("payables", 0)), f"{stats.get('suppliers', 0)} active suppliers · ledger", BLUE, "📤")
         if _can(user, "Supplier Outstanding"):
             if st.button("Party-wise →", key="dash_pay_detail", use_container_width=True):
                 request_nav("Reports", "Supplier Outstanding")
