@@ -3857,11 +3857,35 @@ def pay_payroll_line(line_id, user_id, payment_mode="cash", payment_date=None, b
         if row.get("paid_status") == "paid":
             raise ValueError(f"Already paid ({row.get('payment_document_no') or '—'}).")
         amt = round(float(row.get("net_salary") or 0), 2)
-        if amt <= 0:
-            raise ValueError(
-                "Net salary is zero or negative — nothing to pay. "
-                "Save the sheet (or lower Advance/Loan) so Net is positive, then post again."
+        rec_loan = round(float(row.get("loan_recovery") or 0), 2)
+        rec_adv = round(float(row.get("advance_recovery") or 0), 2)
+        pay_date = str(payment_date or row.get("run_date") or now()[:10])
+        if amt <= 0.009:
+            if rec_loan <= 0.009 and rec_adv <= 0.009:
+                raise ValueError(
+                    "Net salary is zero or negative — nothing to pay. "
+                    "Save the sheet (or lower Advance/Loan) so Net is positive, then post again."
+                )
+            # Net nil but salary already took loan/advance — seal masters, no cash voucher.
+            rec_doc = f"REC/{row['payroll_no']}/{row['emp_code']}"
+            conn.execute(
+                """UPDATE payroll_lines SET paid_status='paid', paid_amount=0, paid_date=?,
+                   payment_mode=?, payment_document_no=?, paid_by=?, paid_at=? WHERE id=?""",
+                (pay_date, "recovery", rec_doc[:80], user_id, now(), line_id),
             )
+            _apply_paid_payroll_loan_recoveries_to_master_conn(conn, int(row["employee_id"]))
+            _apply_paid_payroll_advance_recoveries_to_master_conn(conn, int(row["employee_id"]))
+            _refresh_payroll_paid_status(conn, row["payroll_id"], user_id)
+            return {
+                "document_no": rec_doc,
+                "amount": 0.0,
+                "payment_mode": "recovery",
+                "employee": row["employee_name"],
+                "line_id": int(line_id),
+                "payroll_id": int(row["payroll_id"]),
+                "entry_id": None,
+                "recoveries_sealed": True,
+            }
 
         whole_posted = bool(conn.execute(
             "SELECT 1 FROM general_ledger WHERE reference_type='payroll' AND reference_id=? LIMIT 1",
@@ -3871,7 +3895,6 @@ def pay_payroll_line(line_id, user_id, payment_mode="cash", payment_date=None, b
             # One-employee Post & voucher from Edit Lines / Pay Desk (draft)
             _post_payroll_line_accrual(conn, row, user_id)
 
-        pay_date = str(payment_date or row.get("run_date") or now()[:10])
         label = f"Salary {row['payroll_no']} — {row['employee_name']} ({row['emp_code']})"
         ref = f"{row['payroll_no']}/{row['emp_code']}"
 
@@ -3900,6 +3923,8 @@ def pay_payroll_line(line_id, user_id, payment_mode="cash", payment_date=None, b
                payment_mode=?, payment_document_no=?, paid_by=?, paid_at=? WHERE id=?""",
             (amt, pay_date, mode, doc_no, user_id, now(), line_id),
         )
+        _apply_paid_payroll_loan_recoveries_to_master_conn(conn, int(row["employee_id"]))
+        _apply_paid_payroll_advance_recoveries_to_master_conn(conn, int(row["employee_id"]))
         _refresh_payroll_paid_status(conn, row["payroll_id"], user_id)
         return {
             "document_no": doc_no,
@@ -3927,6 +3952,7 @@ def settle_payroll_line_adjustment(line_id, user_id, note="", payment_date=None)
 
     note = (note or "").strip() or "Ledger adjustment (no cash)"
     with get_connection() as conn:
+        apply_hr(conn, __import__("database"))
         row = conn.execute(
             """SELECT pl.*, pr.document_no AS payroll_no, pr.status AS payroll_status, pr.run_date,
                       e.full_name AS employee_name, e.code AS emp_code
@@ -3956,6 +3982,8 @@ def settle_payroll_line_adjustment(line_id, user_id, note="", payment_date=None)
                payment_mode=?, payment_document_no=?, paid_by=?, paid_at=? WHERE id=?""",
             (amt, pay_date, "adjustment", doc[:80], user_id, now(), line_id),
         )
+        _apply_paid_payroll_loan_recoveries_to_master_conn(conn, int(row["employee_id"]))
+        _apply_paid_payroll_advance_recoveries_to_master_conn(conn, int(row["employee_id"]))
         _refresh_payroll_paid_status(conn, row["payroll_id"], user_id)
         return {
             "document_no": doc,
@@ -3981,7 +4009,9 @@ def pay_payroll(payroll_id, user_id, payment_mode="cash", payment_date=None, ban
             r[0] for r in conn.execute(
                 """SELECT id FROM payroll_lines
                    WHERE payroll_id=? AND COALESCE(paid_status,'unpaid')!='paid'
-                     AND COALESCE(net_salary,0)>0.009""",
+                     AND (COALESCE(net_salary,0)>0.009
+                          OR COALESCE(loan_recovery,0)>0.009
+                          OR COALESCE(advance_recovery,0)>0.009)""",
                 (payroll_id,),
             ).fetchall()
         ]
@@ -4491,6 +4521,16 @@ def settle_advance_cash_return(
                     f"Advance already recovered on payroll {row['document_no'] or row['payroll_id']} "
                     f"({pr_status}). Cannot settle by cash return."
                 )
+            if row["payroll_id"]:
+                paid = conn.execute(
+                    """SELECT 1 FROM payroll_lines pl
+                       JOIN employee_advances a ON a.employee_id=pl.employee_id
+                       WHERE a.id=? AND pl.payroll_id=?
+                         AND COALESCE(pl.paid_status,'')='paid'""",
+                    (int(advance_id), int(row["payroll_id"])),
+                ).fetchone()
+                if paid:
+                    continue
             amt = round(float(row["amount"] or 0), 2)
             if amt > 0:
                 cur = conn.execute(
@@ -4584,6 +4624,7 @@ def settle_advance_cash_return(
         sync = _sync_employee_recoveries_on_draft_payroll(
             conn, adv["employee_id"], adv.get("salary_month"),
         )
+        _apply_paid_payroll_advance_recoveries_to_master_conn(conn, adv["employee_id"])
         return {
             "document_no": adv["document_no"],
             "settlement_document_no": doc_no,
@@ -4872,6 +4913,16 @@ def _undo_draft_payroll_loan_recoveries_for_loan(conn, loan_id) -> list[int]:
         st = str(row["status"] or "").lower()
         if st and st not in ("draft",):
             continue
+        if row["payroll_id"]:
+            paid = conn.execute(
+                """SELECT 1 FROM payroll_lines pl
+                   JOIN employee_loans l ON l.employee_id=pl.employee_id
+                   WHERE l.id=? AND pl.payroll_id=?
+                     AND COALESCE(pl.paid_status,'')='paid'""",
+                (int(loan_id), int(row["payroll_id"])),
+            ).fetchone()
+            if paid:
+                continue
         amt = round(float(row["amount"] or 0), 2)
         cur = conn.execute(
             "SELECT recovered_amount, outstanding_amount, amount FROM employee_loans WHERE id=?",
@@ -4974,78 +5025,173 @@ def _apply_loan_cash_to_installments(conn, loan_id, amount, rec_date, doc_no) ->
     return applied
 
 
-def apply_paid_payroll_loan_recoveries_to_master(employee_id) -> dict:
-    """Attach loan already deducted on *paid* salary to the loan master.
-
-    Cash recovery unhooks draft payroll installments, then remaining outstanding
-    can be put back on the same sheet and paid. GL 100180 is credited at pay
-    time, but LON-0003 is not reduced. This applies those paid ``loan_recovery``
-    amounts onto the loan (installments + outstanding) with no new cash/GL.
-    Idempotent: skips the portion already linked to that payroll_id.
-    """
-    from database import get_connection
-
+def _apply_paid_payroll_loan_recoveries_to_master_conn(conn, employee_id) -> dict:
+    """Attach paid salary loan_recovery onto the loan master (no cash/GL)."""
     eid = int(employee_id)
     applied = []
-    with get_connection() as conn:
-        apply_hr(conn, __import__("database"))
-        rows = conn.execute(
-            """SELECT pr.id AS payroll_id, pr.document_no, pr.run_date,
-                      pr.payroll_month, pr.payroll_year,
-                      pl.loan_recovery, pl.paid_date, pl.paid_status
-               FROM payroll_lines pl
-               JOIN payroll_runs pr ON pr.id=pl.payroll_id
-               WHERE pl.employee_id=?
-                 AND COALESCE(pl.paid_status,'')='paid'
-                 AND COALESCE(pl.loan_recovery,0) > 0.009
-               ORDER BY pr.payroll_year, pr.payroll_month, pr.id""",
-            (eid,),
-        ).fetchall()
-        for row in rows:
-            r = dict(row)
-            pid = int(r["payroll_id"])
-            want = round(float(r.get("loan_recovery") or 0), 2)
-            already = round(float(conn.execute(
-                """SELECT COALESCE(SUM(li.amount),0)
-                   FROM loan_installments li
-                   JOIN employee_loans l ON l.id=li.loan_id
-                   WHERE l.employee_id=? AND li.payroll_id=?
-                     AND COALESCE(li.recovered,0)=1""",
-                (eid, pid),
-            ).fetchone()[0] or 0), 2)
-            gap = round(want - already, 2)
-            if gap <= 0.009:
-                applied.append({
-                    "payroll": r.get("document_no"),
-                    "payroll_id": pid,
-                    "requested": want,
-                    "already_on_loan": already,
-                    "applied": 0.0,
-                })
-                continue
+    rows = conn.execute(
+        """SELECT pr.id AS payroll_id, pr.document_no, pr.run_date,
+                  pl.loan_recovery, pl.paid_date
+           FROM payroll_lines pl
+           JOIN payroll_runs pr ON pr.id=pl.payroll_id
+           WHERE pl.employee_id=?
+             AND COALESCE(pl.paid_status,'')='paid'
+             AND COALESCE(pl.loan_recovery,0) > 0.009
+           ORDER BY pr.payroll_year, pr.payroll_month, pr.id""",
+        (eid,),
+    ).fetchall()
+    for row in rows:
+        r = dict(row)
+        pid = int(r["payroll_id"])
+        want = round(float(r.get("loan_recovery") or 0), 2)
+        already = round(float(conn.execute(
+            """SELECT COALESCE(SUM(li.amount),0)
+               FROM loan_installments li
+               JOIN employee_loans l ON l.id=li.loan_id
+               WHERE l.employee_id=? AND li.payroll_id=?
+                 AND COALESCE(li.recovered,0)=1""",
+            (eid, pid),
+        ).fetchone()[0] or 0), 2)
+        gap = round(want - already, 2)
+        got = 0.0
+        if gap > 0.009:
             due = str(r.get("paid_date") or r.get("run_date") or "")[:10]
             got = round(_recover_loans_capped(conn, eid, pid, due, target_amount=gap), 2)
-            applied.append({
-                "payroll": r.get("document_no"),
-                "payroll_id": pid,
-                "requested": want,
-                "already_on_loan": already,
-                "applied": got,
-            })
-        out_loan = _effective_loan_outstanding(conn, eid)
-        loans = []
-        for ln in conn.execute(
-            """SELECT document_no, amount, recovered_amount, outstanding_amount, status
-               FROM employee_loans WHERE employee_id=? ORDER BY id""",
-            (eid,),
-        ):
-            loans.append(dict(ln))
+        applied.append({
+            "payroll": r.get("document_no"),
+            "payroll_id": pid,
+            "requested": want,
+            "already_on_loan": already,
+            "applied": got,
+        })
+    out_loan = _effective_loan_outstanding(conn, eid)
+    loans = [dict(ln) for ln in conn.execute(
+        """SELECT document_no, amount, recovered_amount, outstanding_amount, status
+           FROM employee_loans WHERE employee_id=? ORDER BY id""",
+        (eid,),
+    )]
     return {
         "employee_id": eid,
         "lines": applied,
         "applied_total": round(sum(float(x.get("applied") or 0) for x in applied), 2),
         "loan_outstanding": out_loan,
         "loans": loans,
+    }
+
+
+def _apply_paid_payroll_advance_recoveries_to_master_conn(conn, employee_id) -> dict:
+    """Attach paid salary advance_recovery onto the advance master (no cash/GL)."""
+    eid = int(employee_id)
+    applied = []
+    rows = conn.execute(
+        """SELECT pr.id AS payroll_id, pr.document_no, pr.run_date,
+                  pl.advance_recovery, pl.paid_date
+           FROM payroll_lines pl
+           JOIN payroll_runs pr ON pr.id=pl.payroll_id
+           WHERE pl.employee_id=?
+             AND COALESCE(pl.paid_status,'')='paid'
+             AND COALESCE(pl.advance_recovery,0) > 0.009
+           ORDER BY pr.payroll_year, pr.payroll_month, pr.id""",
+        (eid,),
+    ).fetchall()
+    for row in rows:
+        r = dict(row)
+        pid = int(r["payroll_id"])
+        want = round(float(r.get("advance_recovery") or 0), 2)
+        already = round(float(conn.execute(
+            """SELECT COALESCE(SUM(s.amount),0)
+               FROM advance_recovery_schedule s
+               JOIN employee_advances a ON a.id=s.advance_id
+               WHERE a.employee_id=? AND s.payroll_id=?
+                 AND COALESCE(s.recovered,0)=1""",
+            (eid, pid),
+        ).fetchone()[0] or 0), 2)
+        gap = round(want - already, 2)
+        got = 0.0
+        if gap > 0.009:
+            due = str(r.get("paid_date") or r.get("run_date") or "")[:10]
+            got = round(_recover_advances_capped(conn, eid, pid, due, target_amount=gap), 2)
+        applied.append({
+            "payroll": r.get("document_no"),
+            "payroll_id": pid,
+            "requested": want,
+            "already_on_advance": already,
+            "applied": got,
+        })
+    out_adv = _effective_advance_outstanding(conn, eid)
+    return {
+        "employee_id": eid,
+        "lines": applied,
+        "applied_total": round(sum(float(x.get("applied") or 0) for x in applied), 2),
+        "advance_outstanding": out_adv,
+    }
+
+
+def apply_paid_payroll_loan_recoveries_to_master(employee_id) -> dict:
+    """Attach loan already deducted on *paid* salary to the loan master.
+
+    Cash recovery unhooks draft payroll installments, then remaining outstanding
+    can be put back on the same sheet and paid. GL 100180 is credited at pay
+    time, but the loan is not reduced. This applies those paid ``loan_recovery``
+    amounts onto the loan (installments + outstanding) with no new cash/GL.
+    Idempotent: skips the portion already linked to that payroll_id.
+    """
+    from database import get_connection
+
+    with get_connection() as conn:
+        apply_hr(conn, __import__("database"))
+        return _apply_paid_payroll_loan_recoveries_to_master_conn(conn, employee_id)
+
+
+def apply_paid_payroll_advance_recoveries_to_master(employee_id) -> dict:
+    """Attach paid salary advance_recovery onto the advance master (no cash/GL)."""
+    from database import get_connection
+
+    with get_connection() as conn:
+        apply_hr(conn, __import__("database"))
+        return _apply_paid_payroll_advance_recoveries_to_master_conn(conn, employee_id)
+
+
+def apply_paid_payroll_recoveries_for_all_employees() -> dict:
+    """Backfill every employee whose paid salary recoveries never hit loan/advance masters."""
+    from database import get_connection
+
+    with get_connection() as conn:
+        apply_hr(conn, __import__("database"))
+        ids = [
+            int(r[0]) for r in conn.execute(
+                """SELECT DISTINCT pl.employee_id
+                   FROM payroll_lines pl
+                   WHERE COALESCE(pl.paid_status,'')='paid'
+                     AND (COALESCE(pl.loan_recovery,0) > 0.009
+                          OR COALESCE(pl.advance_recovery,0) > 0.009)
+                   ORDER BY pl.employee_id"""
+            ).fetchall()
+        ]
+    changed = []
+    loan_total = 0.0
+    adv_total = 0.0
+    for eid in ids:
+        loan = apply_paid_payroll_loan_recoveries_to_master(eid)
+        adv = apply_paid_payroll_advance_recoveries_to_master(eid)
+        lt = float(loan.get("applied_total") or 0)
+        at = float(adv.get("applied_total") or 0)
+        if lt > 0.009 or at > 0.009:
+            changed.append({
+                "employee_id": eid,
+                "loan_applied": lt,
+                "advance_applied": at,
+                "loan_outstanding": loan.get("loan_outstanding"),
+                "advance_outstanding": adv.get("advance_outstanding"),
+            })
+            loan_total = round(loan_total + lt, 2)
+            adv_total = round(adv_total + at, 2)
+    return {
+        "scanned": len(ids),
+        "employees_adjusted": len(changed),
+        "loan_total": loan_total,
+        "advance_total": adv_total,
+        "employees": changed,
     }
 
 
@@ -5179,6 +5325,7 @@ def settle_loan_cash_recovery(
         if remaining > 0.01:
             _rebuild_unpaid_loan_installments(conn, int(loan_id))
         sync = _sync_open_draft_loan_recoveries(conn, ln["employee_id"])
+        _apply_paid_payroll_loan_recoveries_to_master_conn(conn, ln["employee_id"])
         return {
             "document_no": ln["document_no"],
             "settlement_document_no": doc_no,

@@ -130,3 +130,201 @@ def test_paid_payroll_loan_gap_attaches_to_master_without_double_apply():
             assert abs(on67 - 45161.0) < 0.02, on67
     finally:
         _cleanup(path)
+
+
+def _seed_paid_draft_loan(conn, *, code, name, doc, payroll_no, recovered, outstanding, loan_on_sheet, month=9):
+    cur = conn.execute(
+        """INSERT INTO employees(code, full_name, basic_salary, is_active, employment_status)
+           VALUES(?,?,200000,1,'active')""",
+        (code, name),
+    )
+    eid = int(cur.lastrowid)
+    conn.execute(
+        """INSERT INTO employee_loans(
+               document_no, employee_id, issue_date, amount, installments,
+               monthly_installment, recovered_amount, outstanding_amount,
+               reason, status
+           ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (doc, eid, "2026-08-20", recovered + outstanding, 2, outstanding,
+         recovered, outstanding, "test", "issued"),
+    )
+    loan_id = int(conn.execute(
+        "SELECT id FROM employee_loans WHERE document_no=?", (doc,)
+    ).fetchone()[0])
+    cur = conn.execute(
+        """INSERT INTO payroll_runs(
+               document_no, payroll_month, payroll_year, run_date, status,
+               total_gross, total_deductions, total_net
+           ) VALUES(?,?,?,?,?,?,?,?)""",
+        (payroll_no, month, 2026, f"2026-{month:02d}-07", "draft", 200000, loan_on_sheet, 200000 - loan_on_sheet),
+    )
+    pid = int(cur.lastrowid)
+    conn.execute(
+        """INSERT INTO payroll_lines(
+               payroll_id, employee_id, basic_salary, gross_salary,
+               advance_recovery, loan_recovery, total_deductions, net_salary,
+               paid_status, paid_amount, paid_date
+           ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (pid, eid, 200000, 200000, 0, loan_on_sheet, loan_on_sheet, 200000 - loan_on_sheet,
+         "paid", 200000 - loan_on_sheet, "2026-10-20"),
+    )
+    return eid, loan_id, pid
+
+
+def test_cash_undo_does_not_unhook_paid_salary_loan():
+    path = Path(tempfile.gettempdir()) / f"erp_loan_undo_paid_{uuid.uuid4().hex}.db"
+    os.environ["IFS_DB_PATH"] = str(path)
+    db.DB_PATH = path
+    db.reset_runtime_state()
+    db.init_db()
+    try:
+        with db.get_connection() as conn:
+            hr.apply_hr(conn, db)
+            eid, loan_id, pid = _seed_paid_draft_loan(
+                conn, code="EMP-U1", name="Undo Paid", doc="LON-U1",
+                payroll_no="PAY-U1", recovered=0.0, outstanding=10000.0, loan_on_sheet=4000.0,
+            )
+            conn.execute(
+                """INSERT INTO loan_installments(
+                       loan_id, installment_no, due_date, amount, recovered,
+                       recovered_date, payroll_id
+                   ) VALUES(?,?,?,?,1,?,?)""",
+                (loan_id, 1, "2026-09-07", 4000.0, "2026-09-07", pid),
+            )
+            conn.execute(
+                "UPDATE employee_loans SET recovered_amount=4000, outstanding_amount=6000 WHERE id=?",
+                (loan_id,),
+            )
+            undone = hr._undo_draft_payroll_loan_recoveries_for_loan(conn, loan_id)
+            assert pid not in undone
+            inst = dict(conn.execute(
+                """SELECT recovered, payroll_id, amount FROM loan_installments
+                   WHERE loan_id=? AND COALESCE(recovered,0)=1""",
+                (loan_id,),
+            ).fetchone())
+            assert int(inst["recovered"]) == 1
+            assert int(inst["payroll_id"]) == pid
+            out = float(conn.execute(
+                "SELECT outstanding_amount FROM employee_loans WHERE id=?", (loan_id,),
+            ).fetchone()[0])
+            assert abs(out - 6000.0) < 0.02, out
+            assert eid
+    finally:
+        _cleanup(path)
+
+
+def test_cash_undo_still_unhooks_unpaid_draft_loan():
+    path = Path(tempfile.gettempdir()) / f"erp_loan_undo_unpaid_{uuid.uuid4().hex}.db"
+    os.environ["IFS_DB_PATH"] = str(path)
+    db.DB_PATH = path
+    db.reset_runtime_state()
+    db.init_db()
+    try:
+        with db.get_connection() as conn:
+            hr.apply_hr(conn, db)
+            eid, loan_id, pid = _seed_paid_draft_loan(
+                conn, code="EMP-U2", name="Undo Unpaid", doc="LON-U2",
+                payroll_no="PAY-U2", recovered=0.0, outstanding=10000.0, loan_on_sheet=4000.0,
+            )
+            conn.execute(
+                "UPDATE payroll_lines SET paid_status='unpaid', paid_amount=0, paid_date=NULL WHERE payroll_id=?",
+                (pid,),
+            )
+            conn.execute(
+                """INSERT INTO loan_installments(
+                       loan_id, installment_no, due_date, amount, recovered,
+                       recovered_date, payroll_id
+                   ) VALUES(?,?,?,?,1,?,?)""",
+                (loan_id, 1, "2026-09-07", 4000.0, "2026-09-07", pid),
+            )
+            conn.execute(
+                "UPDATE employee_loans SET recovered_amount=4000, outstanding_amount=6000 WHERE id=?",
+                (loan_id,),
+            )
+            undone = hr._undo_draft_payroll_loan_recoveries_for_loan(conn, loan_id)
+            assert pid in undone
+            still = conn.execute(
+                """SELECT COUNT(*) FROM loan_installments
+                   WHERE loan_id=? AND payroll_id=? AND COALESCE(recovered,0)=1""",
+                (loan_id, pid),
+            ).fetchone()[0]
+            assert still == 0
+            out = float(conn.execute(
+                "SELECT outstanding_amount FROM employee_loans WHERE id=?", (loan_id,),
+            ).fetchone()[0])
+            assert abs(out - 10000.0) < 0.02, out
+            assert eid
+    finally:
+        _cleanup(path)
+
+
+def test_apply_all_employees_seals_paid_loan_and_advance_gaps():
+    path = Path(tempfile.gettempdir()) / f"erp_loan_apply_all_{uuid.uuid4().hex}.db"
+    os.environ["IFS_DB_PATH"] = str(path)
+    db.DB_PATH = path
+    db.reset_runtime_state()
+    db.init_db()
+    try:
+        with db.get_connection() as conn:
+            hr.apply_hr(conn, db)
+            e1, loan1, _p1 = _seed_paid_draft_loan(
+                conn, code="EMP-A1", name="All One", doc="LON-A1",
+                payroll_no="PAY-A1", recovered=0.0, outstanding=5000.0, loan_on_sheet=1200.0,
+                month=9,
+            )
+            e2, loan2, _p2 = _seed_paid_draft_loan(
+                conn, code="EMP-A2", name="All Two", doc="LON-A2",
+                payroll_no="PAY-A2", recovered=0.0, outstanding=8000.0, loan_on_sheet=800.0,
+                month=10,
+            )
+            cur = conn.execute(
+                """INSERT INTO employees(code, full_name, basic_salary, is_active, employment_status)
+                   VALUES('EMP-A3','All Three',50000,1,'active')"""
+            )
+            e3 = int(cur.lastrowid)
+            conn.execute(
+                """INSERT INTO employee_advances(
+                       document_no, employee_id, request_date, amount, recovered_amount,
+                       outstanding_amount, monthly_recovery, status
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                ("ADV-A3", e3, "2026-09-01", 3000.0, 0.0, 3000.0, 1500.0, "issued"),
+            )
+            cur = conn.execute(
+                """INSERT INTO payroll_runs(
+                       document_no, payroll_month, payroll_year, run_date, status,
+                       total_gross, total_deductions, total_net
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                ("PAY-A3", 11, 2026, "2026-11-07", "draft", 50000, 1500, 48500),
+            )
+            p3 = int(cur.lastrowid)
+            conn.execute(
+                """INSERT INTO payroll_lines(
+                       payroll_id, employee_id, basic_salary, gross_salary,
+                       advance_recovery, loan_recovery, total_deductions, net_salary,
+                       paid_status, paid_amount, paid_date
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (p3, e3, 50000, 50000, 1500.0, 0, 1500, 48500, "paid", 48500, "2026-10-20"),
+            )
+
+        result = hr.apply_paid_payroll_recoveries_for_all_employees()
+        assert result["scanned"] == 3, result
+        assert result["employees_adjusted"] == 3, result
+        assert abs(result["loan_total"] - 2000.0) < 0.02, result
+        assert abs(result["advance_total"] - 1500.0) < 0.02, result
+
+        with db.get_connection() as conn:
+            o1 = float(conn.execute(
+                "SELECT outstanding_amount FROM employee_loans WHERE id=?", (loan1,),
+            ).fetchone()[0])
+            o2 = float(conn.execute(
+                "SELECT outstanding_amount FROM employee_loans WHERE id=?", (loan2,),
+            ).fetchone()[0])
+            o3 = float(conn.execute(
+                "SELECT outstanding_amount FROM employee_advances WHERE document_no='ADV-A3'",
+            ).fetchone()[0])
+            assert abs(o1 - 3800.0) < 0.02, o1
+            assert abs(o2 - 7200.0) < 0.02, o2
+            assert abs(o3 - 1500.0) < 0.02, o3
+            assert e1 and e2
+    finally:
+        _cleanup(path)
