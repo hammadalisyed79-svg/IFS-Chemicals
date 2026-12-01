@@ -28,6 +28,21 @@ def _user_id():
         return None
 
 
+def _undo_production_month(saved) -> None:
+    """Reverse a posted month. Safe to call before the worksheet is loaded."""
+    try:
+        result = db.reverse_production_month_run(
+            int(saved["id"]), user_id=_user_id()
+        )
+        ff.action_done(
+            f"Reversed {int(result.get('reversed_movements') or 0)} movement(s) "
+            f"(net {float(result.get('reversed_qty') or 0):,.2f}). "
+            "Run is draft again; Phy is unchanged."
+        )
+    except Exception as e:
+        st.error(str(e))
+
+
 def page_production_from_physical():
     from erp_ui.helpers import sticky_page_tabs
 
@@ -145,6 +160,21 @@ def _tab_worksheet():
                 else ""
             )
         )
+    if is_posted and saved:
+        st.caption(
+            f"**{ym}** is posted. Reverse it here before posting another month. "
+            "This removes the stock movements and sets the run back to draft."
+        )
+        if st.button(
+            "Reverse production (undo stock)",
+            key="prod_phy_reverse_top",
+            type="primary",
+            help=(
+                "Deletes this month's production stock movements and "
+                "restores warehouse qty from before Post."
+            ),
+        ):
+            _undo_production_month(saved)
     if already_stock_posted:
         st.warning(
             "Stock movements for this month are **already in the warehouse** "
@@ -846,14 +876,4 @@ def _tab_worksheet():
         key="prod_phy_reverse",
         help="Deletes production stock movements and restores warehouse qty from before Post.",
     ):
-        try:
-            result = db.reverse_production_month_run(
-                int(saved["id"]), user_id=_user_id()
-            )
-            ff.action_done(
-                f"Reversed {int(result.get('reversed_movements') or 0)} movement(s) "
-                f"(net {float(result.get('reversed_qty') or 0):,.2f}). "
-                "Run is draft again; Phy is unchanged."
-            )
-        except Exception as e:
-            st.error(str(e))
+        _undo_production_month(saved)
