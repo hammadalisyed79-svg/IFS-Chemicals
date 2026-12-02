@@ -2199,9 +2199,15 @@ def get_purchase(purchase_id):
             _ro = 0.0
         header["manual_discount"] = abs(_ro) if _ro < -0.005 else 0.0
         header["round_off_adj"] = _ro if _ro >= -0.005 else 0.0
+        try:
+            from db_commercial import ensure_line_unit_weight
+            ensure_line_unit_weight(conn)
+        except Exception:
+            pass
         header["items"] = rows_to_list(conn.execute(
             """SELECT pi.id, pi.invoice_id AS purchase_id, pi.product_id AS item_id,
                       pi.quantity, pi.rate, pi.amount, pi.net_weight,
+                      COALESCE(pi.unit_weight, 0) AS unit_weight,
                       COALESCE(pi.line_discount, 0) AS line_discount,
                       pr.name AS item_name, u.symbol AS unit
                FROM purchase_invoice_items pi
@@ -2219,8 +2225,10 @@ def get_purchase(purchase_id):
             except Exception:
                 st_pct = 0.0
         from tax_engine import discount_pct_from_line_discount
+        from db_commercial import stamp_saved_line_weight
         tax_inc = bool(header.get("tax_inclusive"))
         for li in header["items"]:
+            stamp_saved_line_weight(li)
             qty = float(li.get("quantity") or 0)
             rate = float(li.get("rate") or 0)
             disc_amt = float(li.get("line_discount") or 0)
@@ -2357,10 +2365,13 @@ def save_purchase(data, line_items, purchase_id=None, user_id=None):
         for li in line_items:
             pid = li["item_id"]
             conn.execute(
-                """INSERT INTO purchase_invoice_items (invoice_id, product_id, quantity, rate, amount, net_weight, tax_amount, line_discount)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO purchase_invoice_items
+                   (invoice_id, product_id, quantity, rate, amount, net_weight, unit_weight,
+                    tax_amount, line_discount)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (purchase_id, pid, li["quantity"], li["rate"], li["line_amount"],
-                 float(li.get("net_weight") or 0), li.get("tax_amount", 0), li.get("line_discount", 0)),
+                 float(li.get("net_weight") or 0), float(li.get("unit_weight") or 0),
+                 li.get("tax_amount", 0), li.get("line_discount", 0)),
             )
             conn.execute("UPDATE products SET purchase_price=?, modified_at=? WHERE id=?", (li["rate"], ts, pid))
 
@@ -2596,10 +2607,12 @@ def get_sale(sale_id):
     with get_connection() as conn:
         try:
             from db_v3 import _add_col
+            from db_commercial import ensure_line_unit_weight
             _add_col(conn, "sales_invoices", "show_pcs", "INTEGER DEFAULT 0")
             _add_col(conn, "sales_invoices", "customer_order_no", "TEXT")
             _add_col(conn, "sales_invoice_items", "packing_size", "TEXT")
             _add_col(conn, "customers", "invoice_pcs_mode", "INTEGER DEFAULT 0")
+            ensure_line_unit_weight(conn)
         except Exception:
             pass
         header = row_to_dict(conn.execute(
@@ -2641,6 +2654,7 @@ def get_sale(sale_id):
             """SELECT si.id, si.invoice_id AS sale_id, si.product_id AS item_id,
                       si.product_id,
                       si.quantity, si.rate, si.amount, si.net_weight,
+                      COALESCE(si.unit_weight, 0) AS unit_weight,
                       COALESCE(si.line_discount, 0) AS line_discount,
                       COALESCE(si.packing_size, pr.packing_size) AS packing_size,
                       pr.code AS item_code, pr.code AS product_code,
@@ -2669,8 +2683,10 @@ def get_sale(sale_id):
             except Exception:
                 st_pct = 0.0
         from tax_engine import discount_pct_from_line_discount
+        from db_commercial import stamp_saved_line_weight
         tax_inc = bool(header.get("tax_inclusive"))
         for li in header["items"]:
+            stamp_saved_line_weight(li)
             qty = float(li.get("quantity") or 0)
             rate = float(li.get("rate") or 0)
             disc_amt = float(li.get("line_discount") or 0)
@@ -2859,10 +2875,13 @@ def save_sale(data, line_items, sale_id=None, user_id=None):
                 ).fetchone()
                 pack = (prow["packing_size"] if prow else None) or None
             conn.execute(
-                """INSERT INTO sales_invoice_items (invoice_id, product_id, quantity, rate, amount, net_weight, tax_amount, line_discount, packing_size)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO sales_invoice_items
+                   (invoice_id, product_id, quantity, rate, amount, net_weight, unit_weight,
+                    tax_amount, line_discount, packing_size)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (sale_id, pid, li["quantity"], li["rate"], li["line_amount"],
-                 float(li.get("net_weight") or 0), li.get("tax_amount", 0), li.get("line_discount", 0),
+                 float(li.get("net_weight") or 0), float(li.get("unit_weight") or 0),
+                 li.get("tax_amount", 0), li.get("line_discount", 0),
                  pack),
             )
 
@@ -3047,6 +3066,11 @@ def search_purchase_returns(
 
 def get_purchase_return(return_id):
     with get_connection() as conn:
+        try:
+            from db_commercial import ensure_line_unit_weight, stamp_saved_line_weight
+            ensure_line_unit_weight(conn)
+        except Exception:
+            stamp_saved_line_weight = None
         header = row_to_dict(conn.execute(
             """SELECT pr.id, pr.document_no AS return_no, pr.return_date, pr.invoice_id AS purchase_id,
                       pr.supplier_id, pr.subtotal, pr.total, pr.notes, pr.created_at, pr.modified_at,
@@ -3064,10 +3088,14 @@ def get_purchase_return(return_id):
             header["items"] = rows_to_list(conn.execute(
                 """SELECT pri.id, pri.return_id, pri.product_id AS item_id, pri.quantity, pri.rate, pri.amount,
                           COALESCE(pri.net_weight, 0) AS net_weight,
+                          COALESCE(pri.unit_weight, 0) AS unit_weight,
                           p.name AS item_name FROM purchase_return_items pri
                    JOIN products p ON pri.product_id=p.id WHERE pri.return_id=?""",
                 (return_id,),
             ).fetchall())
+            if stamp_saved_line_weight:
+                for li in header["items"]:
+                    stamp_saved_line_weight(li)
         return header
 
 
@@ -3127,10 +3155,10 @@ def save_purchase_return(data, line_items, return_id=None, user_id=None):
                 raise ValueError(f"Insufficient stock for return item ID {pid}")
             conn.execute(
                 """INSERT INTO purchase_return_items
-                   (return_id, product_id, quantity, rate, amount, net_weight)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (return_id, product_id, quantity, rate, amount, net_weight, unit_weight)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (return_id, pid, li["quantity"], li["rate"], li["line_amount"],
-                 float(li.get("net_weight") or 0)),
+                 float(li.get("net_weight") or 0), float(li.get("unit_weight") or 0)),
             )
             _adjust_warehouse_stock(conn, pid, wh, -li["quantity"])
             _record_movement(
@@ -3225,6 +3253,11 @@ def search_sale_returns(
 
 def get_sale_return(return_id):
     with get_connection() as conn:
+        try:
+            from db_commercial import ensure_line_unit_weight, stamp_saved_line_weight
+            ensure_line_unit_weight(conn)
+        except Exception:
+            stamp_saved_line_weight = None
         header = row_to_dict(conn.execute(
             """SELECT sr.id, sr.document_no AS return_no, sr.return_date, sr.invoice_id AS sale_id,
                       sr.customer_id, sr.subtotal, sr.total, sr.notes, sr.created_at, sr.modified_at,
@@ -3242,10 +3275,14 @@ def get_sale_return(return_id):
             header["items"] = rows_to_list(conn.execute(
                 """SELECT sri.id, sri.return_id, sri.product_id AS item_id, sri.quantity, sri.rate, sri.amount,
                           COALESCE(sri.net_weight, 0) AS net_weight,
+                          COALESCE(sri.unit_weight, 0) AS unit_weight,
                           p.name AS item_name FROM sales_return_items sri
                    JOIN products p ON sri.product_id=p.id WHERE sri.return_id=?""",
                 (return_id,),
             ).fetchall())
+            if stamp_saved_line_weight:
+                for li in header["items"]:
+                    stamp_saved_line_weight(li)
         return header
 
 
@@ -3301,10 +3338,11 @@ def save_sale_return(data, line_items, return_id=None, user_id=None):
             pid = li["item_id"]
             conn.execute(
                 """INSERT INTO sales_return_items
-                   (return_id, product_id, quantity, rate, amount, net_weight)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (return_id, product_id, quantity, rate, amount, net_weight, unit_weight)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (return_id, pid, li["quantity"], li["rate"],
-                 li.get("line_amount", li.get("amount", 0)), float(li.get("net_weight") or 0)),
+                 li.get("line_amount", li.get("amount", 0)), float(li.get("net_weight") or 0),
+                 float(li.get("unit_weight") or 0)),
             )
             _adjust_warehouse_stock(conn, pid, wh, li["quantity"])
             _record_movement(

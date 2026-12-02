@@ -74,9 +74,10 @@ def _seed_sal_edit(sale, cust_opts, *, cust=None, inv=None, sdate=None, notes=No
     st.session_state["sal_edit_lines"] = hlp._pad_line_rows([
         {"item_id": li["item_id"], "quantity": li["quantity"], "rate": li["rate"],
          "amount": li["amount"], "net_weight": li.get("net_weight", 0),
+         "unit_weight": li.get("unit_weight") or 0,
          "discount_pct": float(li.get("discount_pct") or 0),
          "line_discount": float(li.get("line_discount") or 0),
-         "_disc_locked": True}
+         "_disc_locked": True, "_weight_locked": True}
         for li in sale["items"]
     ])
 

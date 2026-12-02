@@ -2687,13 +2687,65 @@ def _calc_auto_net_weight(product, qty):
 
 
 def _line_unit_weight_kg(qty, net_wt, product=None):
-    """Per-unit weight from line net ÷ qty, else product standard weight."""
+    """Per-unit weight saved on this line (net ÷ qty). Does not read the product master."""
     qty = float(qty or 0)
     net = float(net_wt or 0)
     if qty > 0 and net > 0:
         return round(net / qty, 4)
-    sw = float((product or {}).get("standard_weight") or 0)
-    return round(sw, 4) if sw > 0 else 0.0
+    return 0.0
+
+
+def _saved_line_unit_kg(line, prod_id):
+    """Kg per unit already on this invoice line.
+
+    None means the line is new (or the product was just changed), so the
+    current product standard weight may be used. 0 means the line was saved
+    with no weight and must stay that way.
+    """
+    if not line or not prod_id:
+        return None
+    line_pid = line.get("item_id") or line.get("product_id")
+    try:
+        if int(line_pid or 0) != int(prod_id):
+            return None
+    except (TypeError, ValueError):
+        return None
+    try:
+        uw = float(line.get("unit_weight") or 0)
+    except (TypeError, ValueError):
+        uw = 0.0
+    if uw > 0:
+        return uw
+    try:
+        qty = float(line.get("quantity") or 0)
+        net = float(line.get("net_weight") or 0)
+    except (TypeError, ValueError):
+        qty, net = 0.0, 0.0
+    if qty > 0 and net > 0:
+        return net / qty
+    if line.get("_weight_locked") or line.get("id"):
+        return 0.0
+    return None
+
+
+def _apply_weight_snapshot(row, line, product, qty, net_wt):
+    """Keep this line on the weight it was entered with."""
+    prod_id = product.get("id") if product else 0
+    frozen = _saved_line_unit_kg(line, prod_id)
+    qty = float(qty or 0)
+    net_wt = float(net_wt or 0)
+    if frozen is None:
+        if qty > 0 and net_wt > 0:
+            uw = net_wt / qty
+        else:
+            uw = float(product.get("standard_weight") or 0) if product else 0.0
+    else:
+        uw = frozen
+        if qty > 0 and net_wt > 0 and abs(net_wt - qty * frozen) >= 0.001:
+            uw = net_wt / qty
+    row["unit_weight"] = round(float(uw or 0), 6)
+    row["_weight_locked"] = True
+    return row
 
 
 def _unit_weight_display(cols, col_idx, qty, net_wt, product):
@@ -2710,23 +2762,32 @@ def _unit_weight_display(cols, col_idx, qty, net_wt, product):
 
 
 def _net_weight_input(cols, col_idx, product, qty, line, key_prefix, row_index):
-    """Auto-fill net weight when product or qty changes; allow manual override."""
+    """Fill net weight from the weight saved on this line.
+
+    A new line uses the product's current standard weight. Opening or editing
+    an existing invoice keeps that line's own weight, even if the product
+    master was changed later. Changing quantity scales the saved unit weight.
+    """
     prod_id = product["id"] if product else 0
     qty = float(qty or 0)
-    sig = f"{prod_id}:{qty}"
+    frozen = _saved_line_unit_kg(line, prod_id) if product else None
+    sig = f"{prod_id}:{qty}:{'' if frozen is None else round(float(frozen), 6)}"
     sig_key = f"{key_prefix}_wtsig_{row_index}"
     wt_key = f"{key_prefix}_iw_{row_index}"
     if st.session_state.get(sig_key) != sig:
         st.session_state[sig_key] = sig
         st.session_state.pop(wt_key, None)
-    default = _calc_auto_net_weight(product, qty)
-    if wt_key not in st.session_state and line:
-        stored = float(line.get("net_weight") or 0)
-        line_pid = line.get("item_id") or line.get("product_id")
-        if stored > 0 and line_pid == prod_id and float(line.get("quantity") or 0) == qty:
+    if frozen is not None:
+        default = round(qty * frozen, 3) if frozen > 0 else float((line or {}).get("net_weight") or 0)
+        stored = float((line or {}).get("net_weight") or 0)
+        stored_qty = float((line or {}).get("quantity") or 0)
+        if stored > 0 and abs(stored_qty - qty) < 0.0001:
             default = stored
+    else:
+        default = _calc_auto_net_weight(product, qty)
     return cols[col_idx].number_input(
         "Wt", min_value=0.0, value=default, key=wt_key, format="%.3f", label_visibility="collapsed",
+        help="Saved on this invoice line. Changing the product weight later does not change it.",
     )
 
 
@@ -2853,6 +2914,7 @@ def line_items_editor(
                     "discount_pct": disc_pct, "tax_rate_id": prod.get("tax_rate_id"),
                     "_row_uid": rid,
                 }
+                _apply_weight_snapshot(row, line, prod, qty, net_wt)
                 if show_tax and prod.get("tax_rate_id"):
                     tr = db.get_tax_rate(prod["tax_rate_id"])
                     if tr:
@@ -3092,6 +3154,9 @@ def smart_line_item_editor(
                 }
                 if show_weight:
                     row["net_weight"] = net_wt
+                else:
+                    row["net_weight"] = float(line.get("net_weight") or 0)
+                _apply_weight_snapshot(row, line, prod, qty, row["net_weight"])
                 updated.append(row)
             else:
                 keep = dict(line)
@@ -3193,7 +3258,10 @@ def smart_line_item_editor(
                     ])
                 st.rerun()
     if show_weight and valid:
-        st.caption("Unit Wt = Net Wt ÷ Qty (grey **std** = product standard weight for comparison).")
+        st.caption(
+            "Unit Wt is the weight saved on this line. "
+            "Grey **std** is the product's current weight and does not change this invoice."
+        )
     return valid, sum(l["amount"] for l in valid)
 
 

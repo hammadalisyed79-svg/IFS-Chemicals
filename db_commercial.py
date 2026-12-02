@@ -217,6 +217,7 @@ def apply_commercial(conn, db_module):
             "INSERT INTO schema_meta(key,value) VALUES('commercial_version','12') "
             "ON CONFLICT(key) DO UPDATE SET value='12'"
         )
+    ensure_line_unit_weight(conn)
     ensure_gate_pass_schema(conn)
     if _col_exists(conn, "weight_slips", "status"):
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ws_status ON weight_slips(status)")
@@ -385,21 +386,102 @@ def _apply_invoice_workflow_v5(conn):
     conn.execute("UPDATE purchase_invoices SET status='approved' WHERE status IN ('posted', '') OR status IS NULL")
 
 
+_UNIT_WEIGHT_TABLES = (
+    "sales_invoice_items",
+    "purchase_invoice_items",
+    "sales_return_items",
+    "purchase_return_items",
+)
+_unit_weight_backfilled = False
+
+
+def ensure_line_unit_weight(conn):
+    """Snapshot kg-per-unit on invoice lines so a later product weight edit cannot rewrite them."""
+    global _unit_weight_backfilled
+    present = False
+    for table in _UNIT_WEIGHT_TABLES:
+        _add_col(conn, table, "unit_weight", "REAL DEFAULT 0")
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone():
+            present = True
+    if _unit_weight_backfilled or not present:
+        return
+    for table in _UNIT_WEIGHT_TABLES:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone():
+            continue
+        if not _col_exists(conn, table, "net_weight"):
+            continue
+        conn.execute(
+            f"""UPDATE {table}
+                SET unit_weight = ROUND(net_weight * 1.0 / quantity, 6)
+                WHERE COALESCE(unit_weight, 0) = 0
+                  AND COALESCE(quantity, 0) > 0
+                  AND COALESCE(net_weight, 0) > 0"""
+        )
+    _unit_weight_backfilled = True
+
+
+def stamp_saved_line_weight(li):
+    """Mark a loaded invoice line so a later product-weight edit cannot replace it."""
+    qty = float(li.get("quantity") or 0)
+    net = float(li.get("net_weight") or 0)
+    uw = float(li.get("unit_weight") or 0)
+    if uw <= 0 and qty > 0 and net > 0:
+        uw = round(net / qty, 6)
+    li["unit_weight"] = uw if uw > 0 else 0.0
+    li["_weight_locked"] = True
+    return li
+
+
 def enrich_line_weights(conn, line_items):
-    """Fill net_weight on lines from qty × standard_weight when missing."""
+    """Fill net weight on new lines from the product master.
+
+    A line that already belongs to an invoice keeps its saved unit weight.
+    Changing the product standard weight does not rewrite that line.
+    """
+    ensure_line_unit_weight(conn)
     out = []
     for li in line_items:
         row = dict(li)
         pid = row.get("item_id") or row.get("product_id")
         qty = float(row.get("quantity") or 0)
         nw = float(row.get("net_weight") or 0)
-        if pid and nw <= 0:
-            pr = conn.execute("SELECT standard_weight FROM products WHERE id=?", (pid,)).fetchone()
+        uw = float(row.get("unit_weight") or 0)
+        locked = bool(row.get("_weight_locked") or row.get("id"))
+        if uw > 0 and qty > 0:
+            if nw > 0 and abs(nw - qty * uw) >= 0.05:
+                uw = nw / qty
+            else:
+                nw = round(qty * uw, 3)
+            row["unit_weight"] = round(uw, 6)
+            row["net_weight"] = nw
+            out.append(row)
+            continue
+        if nw > 0:
+            row["net_weight"] = nw
+            if qty > 0:
+                row["unit_weight"] = round(nw / qty, 6)
+            out.append(row)
+            continue
+        if locked:
+            row["net_weight"] = 0.0
+            row["unit_weight"] = 0.0
+            out.append(row)
+            continue
+        if pid and qty > 0:
+            pr = conn.execute(
+                "SELECT standard_weight FROM products WHERE id=?", (pid,)
+            ).fetchone()
             sw = float(pr[0] or 0) if pr else 0
             if sw > 0:
                 nw = round(qty * sw, 3)
-            elif qty > 0:
+                row["unit_weight"] = sw
+            else:
                 nw = qty
+                row["unit_weight"] = 1.0
         row["net_weight"] = nw
         out.append(row)
     return out

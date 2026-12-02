@@ -58,9 +58,10 @@ def _seed_pur_edit(purchase, sup_opts, *, sup=None, inv=None, pdate=None, pay_mo
     st.session_state["pur_edit_lines"] = hlp._pad_line_rows([
         {"item_id": li["item_id"], "quantity": li["quantity"], "rate": li["rate"],
          "amount": li["amount"], "net_weight": li.get("net_weight", 0),
+         "unit_weight": li.get("unit_weight") or 0,
          "discount_pct": float(li.get("discount_pct") or 0),
          "line_discount": float(li.get("line_discount") or 0),
-         "_disc_locked": True}
+         "_disc_locked": True, "_weight_locked": True}
         for li in purchase["items"]
     ])
 

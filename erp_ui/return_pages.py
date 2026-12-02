@@ -40,7 +40,8 @@ def _seed_pr_edit(ret, sup_opts, *, sup=None, ret_no=None, rdate=None, notes=Non
     }
     st.session_state["pr_edit_lines"] = hlp._pad_line_rows([
         {"item_id": li["item_id"], "quantity": li["quantity"], "rate": li["rate"],
-         "amount": li["amount"], "net_weight": li.get("net_weight", 0)}
+         "amount": li["amount"], "net_weight": li.get("net_weight", 0),
+         "unit_weight": li.get("unit_weight") or 0, "_weight_locked": True}
         for li in ret["items"]
     ])
 
@@ -58,7 +59,8 @@ def _seed_sr_edit(ret, cust_opts, *, cust=None, ret_no=None, rdate=None, notes=N
     }
     st.session_state["sr_edit_lines"] = hlp._pad_line_rows([
         {"item_id": li["item_id"], "quantity": li["quantity"], "rate": li["rate"],
-         "amount": li["amount"], "net_weight": li.get("net_weight", 0)}
+         "amount": li["amount"], "net_weight": li.get("net_weight", 0),
+         "unit_weight": li.get("unit_weight") or 0, "_weight_locked": True}
         for li in ret["items"]
     ])
 
