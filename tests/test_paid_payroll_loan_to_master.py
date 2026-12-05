@@ -328,3 +328,50 @@ def test_apply_all_employees_seals_paid_loan_and_advance_gaps():
             assert e1 and e2
     finally:
         _cleanup(path)
+
+
+def test_salary_before_loan_issue_does_not_clear_the_loan():
+    """A 2022 salary deduction must not wipe a loan paid out in 2026."""
+    path = Path(tempfile.gettempdir()) / f"erp_loan_preissue_{uuid.uuid4().hex}.db"
+    os.environ["IFS_DB_PATH"] = str(path)
+    db.DB_PATH = path
+    db.reset_runtime_state()
+    db.init_db()
+    try:
+        with db.get_connection() as conn:
+            hr.apply_hr(conn, db)
+            cur = conn.execute(
+                """INSERT INTO employees(code, full_name, basic_salary, is_active, employment_status)
+                   VALUES('EMP-A0030','Atizaz',60000,1,'active')"""
+            )
+            eid = int(cur.lastrowid)
+            conn.execute(
+                """INSERT INTO employee_loans(
+                       document_no, employee_id, issue_date, amount, installments,
+                       monthly_installment, recovered_amount, outstanding_amount,
+                       reason, status
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                ("LON-0072", eid, "2026-11-26", 50000.0, 10, 5000.0, 0.0, 50000.0, "Loan Paid to", "issued"),
+            )
+            cur = conn.execute(
+                """INSERT INTO payroll_runs(
+                       document_no, payroll_month, payroll_year, run_date, status,
+                       total_gross, total_deductions, total_net
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                ("PAY-0001", 1, 2022, "2022-01-31", "paid", 74800, 59820, 14980),
+            )
+            pay_id = int(cur.lastrowid)
+            conn.execute(
+                """INSERT INTO payroll_lines(
+                       payroll_id, employee_id, basic_salary, gross_salary,
+                       advance_recovery, loan_recovery, total_deductions, net_salary,
+                       paid_status, paid_amount, paid_date
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (pay_id, eid, 40800, 74800, 25820, 34000, 59820, 14980,
+                 "paid", 14980, "2022-01-31"),
+            )
+        result = hr.apply_paid_payroll_loan_recoveries_to_master(eid)
+        assert abs(result["applied_total"]) < 0.02, result
+        assert abs(result["loan_outstanding"] - 50000.0) < 0.02, result
+    finally:
+        _cleanup(path)

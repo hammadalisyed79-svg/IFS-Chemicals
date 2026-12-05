@@ -143,6 +143,13 @@ def apply_hr(conn, db_module):
             "ON CONFLICT(key) DO UPDATE SET value='10'"
         )
         ver = 10
+    if ver < 11:
+        _release_loan_recoveries_before_issue(conn)
+        conn.execute(
+            "INSERT INTO schema_meta(key,value) VALUES('hr_version','11') "
+            "ON CONFLICT(key) DO UPDATE SET value='11'"
+        )
+        ver = 11
     # Idempotent: ensure Cash & HR role exists (do not re-assign users)
     try:
         aid = conn.execute("SELECT id FROM users WHERE username='admin'").fetchone()
@@ -207,6 +214,58 @@ def _apply_hr_v9(conn):
     _add_col(conn, "employee_advances", "settled_at", "TEXT")
     _add_col(conn, "employee_advances", "settled_by", "INTEGER")
     _add_col(conn, "employee_advances", "settlement_notes", "TEXT")
+
+
+def _release_loan_recoveries_before_issue(conn) -> int:
+    """Give back salary deductions that were booked onto a loan before it existed.
+
+    The employee ledger closing is outstanding loan. Those early rows closed the
+    loan, so the amount disappeared from the ledger even though the cash was
+    paid out and this month's salary did not recover it.
+    """
+    rows = conn.execute(
+        """SELECT li.id, li.loan_id, li.amount
+           FROM loan_installments li
+           JOIN employee_loans l ON l.id=li.loan_id
+           JOIN payroll_runs pr ON pr.id=li.payroll_id
+           WHERE COALESCE(li.recovered,0)=1
+             AND li.payroll_id IS NOT NULL
+             AND TRIM(COALESCE(li.cash_document_no,''))=''
+             AND length(TRIM(COALESCE(l.issue_date,'')))>=7
+             AND LOWER(COALESCE(l.status,''))!='rejected'
+             AND printf('%04d-%02d', pr.payroll_year, pr.payroll_month) < substr(l.issue_date,1,7)"""
+    ).fetchall()
+    if not rows:
+        return 0
+    by_loan = {}
+    for row in rows:
+        by_loan.setdefault(int(row["loan_id"]), []).append(row)
+    for loan_id, insts in by_loan.items():
+        amt = round(sum(float(i["amount"] or 0) for i in insts), 2)
+        ln = conn.execute(
+            "SELECT recovered_amount, outstanding_amount, amount FROM employee_loans WHERE id=?",
+            (loan_id,),
+        ).fetchone()
+        if not ln or amt <= 0:
+            continue
+        principal = float(ln["amount"] or 0)
+        new_rec = max(0.0, round(float(ln["recovered_amount"] or 0) - amt, 2))
+        new_out = min(principal, round(float(ln["outstanding_amount"] or 0) + amt, 2))
+        if new_rec + new_out > principal + 0.02:
+            new_out = max(0.0, round(principal - new_rec, 2))
+        conn.execute(
+            """UPDATE employee_loans
+               SET recovered_amount=?, outstanding_amount=?, status=?
+               WHERE id=?""",
+            (new_rec, new_out, "closed" if new_out <= 0.01 else "issued", loan_id),
+        )
+        ids = [int(i["id"]) for i in insts]
+        conn.execute(
+            f"DELETE FROM loan_installments WHERE id IN ({','.join('?' * len(ids))})",
+            ids,
+        )
+        _rebuild_unpaid_loan_installments(conn, loan_id)
+    return len(by_loan)
 
 
 def _apply_hr_v10(conn):
@@ -1769,20 +1828,29 @@ def _rebuild_unpaid_loan_installments(conn, loan_id):
         left = round(left - amt, 2)
 
 
-def _recover_loans_capped(conn, employee_id, payroll_id, due_date, target_amount=None):
+def _recover_loans_capped(
+    conn, employee_id, payroll_id, due_date, target_amount=None, issued_on_or_before=None,
+):
     """Recover loan installments; if target_amount set, stop at that total (partial OK).
 
     Auto mode (target_amount=None): at most **one** installment per loan for this
     payroll — never the full outstanding balance in one run.
+
+    issued_on_or_before: do not take a salary deduction from a loan that was
+    issued after that payroll month. Old imported deductions must not wipe a
+    new loan off the employee ledger.
     """
     total = 0.0
     cap = None if target_amount is None else round(float(target_amount), 2)
-    loans = conn.execute(
-        """SELECT id, monthly_installment, outstanding_amount FROM employee_loans
-           WHERE employee_id=? AND status='issued' AND outstanding_amount>0
-           ORDER BY id""",
-        (employee_id,),
-    ).fetchall()
+    sql = """SELECT id, monthly_installment, outstanding_amount FROM employee_loans
+             WHERE employee_id=? AND status='issued' AND outstanding_amount>0"""
+    params = [employee_id]
+    if issued_on_or_before:
+        sql += """ AND (issue_date IS NULL OR TRIM(COALESCE(issue_date,''))=''
+                       OR substr(issue_date,1,10) <= ?)"""
+        params.append(str(issued_on_or_before)[:10])
+    sql += " ORDER BY id"
+    loans = conn.execute(sql, params).fetchall()
     for ln in loans:
         if cap is not None and total >= cap - 0.009:
             break
@@ -5031,6 +5099,7 @@ def _apply_paid_payroll_loan_recoveries_to_master_conn(conn, employee_id) -> dic
     applied = []
     rows = conn.execute(
         """SELECT pr.id AS payroll_id, pr.document_no, pr.run_date,
+                  pr.payroll_year, pr.payroll_month,
                   pl.loan_recovery, pl.paid_date
            FROM payroll_lines pl
            JOIN payroll_runs pr ON pr.id=pl.payroll_id
@@ -5056,7 +5125,16 @@ def _apply_paid_payroll_loan_recoveries_to_master_conn(conn, employee_id) -> dic
         got = 0.0
         if gap > 0.009:
             due = str(r.get("paid_date") or r.get("run_date") or "")[:10]
-            got = round(_recover_loans_capped(conn, eid, pid, due, target_amount=gap), 2)
+            try:
+                period_end = (
+                    f"{int(r['payroll_year']):04d}-{int(r['payroll_month']):02d}-"
+                    f"{days_in_month(r['payroll_year'], r['payroll_month']):02d}"
+                )
+            except (TypeError, ValueError):
+                period_end = due
+            got = round(_recover_loans_capped(
+                conn, eid, pid, due, target_amount=gap, issued_on_or_before=period_end,
+            ), 2)
         applied.append({
             "payroll": r.get("document_no"),
             "payroll_id": pid,
