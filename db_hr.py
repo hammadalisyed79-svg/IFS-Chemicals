@@ -2028,7 +2028,8 @@ def _recover_advances_capped(conn, employee_id, payroll_id, due_date, target_amo
         except (TypeError, ValueError, KeyError):
             payroll_ym = None
     advances = conn.execute(
-        """SELECT id, monthly_recovery, outstanding_amount, salary_month FROM employee_advances
+        """SELECT id, monthly_recovery, outstanding_amount, salary_month, request_date
+           FROM employee_advances
            WHERE employee_id=? AND status='issued' AND outstanding_amount>0
            ORDER BY id""",
         (employee_id,),
@@ -2038,8 +2039,11 @@ def _recover_advances_capped(conn, employee_id, payroll_id, due_date, target_amo
             break
         a = dict(adv)
         sm = (a.get("salary_month") or "").strip()[:7]
+        if not sm:
+            sm = str(a.get("request_date") or "").strip()[:7]
         if sm and payroll_ym and sm > payroll_ym:
-            # Scheduled for a later salary month — skip this payroll
+            # This advance did not exist in that salary month — do not clear it
+            # with an older deduction.
             continue
         auto_one = cap is None
         took = 0
