@@ -1170,6 +1170,40 @@ def _pdf_latin1(text) -> str:
     return s.encode("latin-1", "replace").decode("latin-1")
 
 
+def _pdf_bordered_row(pdf, cells, *, line_h=4.2, font_size=8, bold=False):
+    """One bordered table row. cells are (text, width, align). Text stays inside the page."""
+    pdf.set_font("Helvetica", "B" if bold else "", font_size)
+    prepared = []
+    max_lines = 1
+    for text, width, align in cells:
+        inner = max(width - 1.2, 4)
+        lines = pdf.multi_cell(
+            inner, line_h, _pdf_latin1(text),
+            dry_run=True, output="LINES",
+        ) or [""]
+        prepared.append((lines, width, inner, align or "L"))
+        max_lines = max(max_lines, len(lines))
+    row_h = max_lines * line_h + 0.8
+    if pdf.y + row_h > pdf.page_break_trigger:
+        pdf.add_page()
+    y = pdf.get_y()
+    x = pdf.l_margin
+    pdf.set_auto_page_break(False)
+    try:
+        for lines, width, inner, align in prepared:
+            pdf.rect(x, y, width, row_h)
+            pdf.set_xy(x + 0.6, y + 0.4)
+            pdf.multi_cell(
+                inner, line_h, "\n".join(lines),
+                border=0, align=align,
+                new_x="RIGHT", new_y="TOP",
+            )
+            x += width
+    finally:
+        pdf.set_auto_page_break(True, margin=14)
+    pdf.set_xy(pdf.l_margin, y + row_h)
+
+
 def sales_order_pdf_bytes(order_id, *, hide_rates: bool = False, include_company: bool = True) -> bytes:
     """Proper Sales Order PDF (not HTML scrape) for Download PDF."""
     from fpdf import FPDF
@@ -1342,13 +1376,211 @@ def _scraped_html_pdf_bytes(html: str, title: str, *, include_company: bool = Tr
         clean = _pdf_latin1(raw.strip())
         if len(clean) < 2:
             continue
-        # Chunk long lines so multi_cell never overflows
+        # new_x must return to the left margin. The default (RIGHT) walks
+        # each following line off the page, which is why downloads looked blank.
         while clean:
             chunk, clean = clean[:180], clean[180:]
             try:
-                pdf.multi_cell(usable, 4, chunk)
+                pdf.multi_cell(usable, 4, chunk, new_x="LMARGIN", new_y="NEXT")
             except Exception:
+                pdf.set_x(pdf.l_margin)
                 pdf.cell(usable, 4, chunk[:90], new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
+
+
+def purchase_order_pdf_bytes(po_id, *, include_company: bool = True) -> bytes:
+    """Purchase order PDF with supplier, line table, and totals on the page."""
+    from fpdf import FPDF
+
+    inv = db.get_purchase_order(po_id)
+    if not inv:
+        raise ValueError("Purchase order not found.")
+
+    raw_items = list(inv.get("items") or [])
+    has_receipts = any(float(it.get("received_qty") or 0) > 0.0001 for it in raw_items)
+    items = []
+    total_wt = 0.0
+    total_qty = 0.0
+    for src in raw_items:
+        ordered = float(src.get("ordered_qty") or src.get("quantity") or 0)
+        received = float(src.get("received_qty") or 0)
+        pending = round(float(src.get("pending_qty") or max(ordered - received, 0)), 3)
+        if has_receipts:
+            if pending <= 0.0001:
+                continue
+            display_qty = pending
+        else:
+            display_qty = ordered
+        name = src.get("product_name") or src.get("item_name") or ""
+        code = (src.get("product_code") or "").strip()
+        label = f"{code} - {name}" if code else name
+        nw = float(src.get("net_weight") or 0)
+        if nw <= 0:
+            sw = float(src.get("standard_weight") or 0)
+            if sw > 0 and display_qty > 0:
+                nw = round(sw * display_qty, 3)
+        rate = float(src.get("rate") or 0)
+        disc_pct = float(src.get("discount_pct") or 0)
+        disc_amt = float(src.get("line_discount") or 0)
+        amount = float(src.get("amount") or 0)
+        if amount <= 0 and display_qty and rate:
+            amount = round(display_qty * rate, 2)
+        items.append({
+            "label": label,
+            "qty": display_qty,
+            "received": received,
+            "unit": (src.get("unit") or "").strip(),
+            "net_weight": nw,
+            "rate": rate,
+            "disc_pct": disc_pct,
+            "disc_amt": disc_amt,
+            "amount": amount,
+        })
+        total_wt += nw
+        total_qty += display_qty
+    has_disc = any(it["disc_pct"] > 0.005 or it["disc_amt"] > 0.005 for it in items)
+
+    pdf = FPDF(format="A4")
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.set_margins(14, 14, 14)
+    pdf.add_page()
+
+    if include_company:
+        co = get_company_info()
+        pdf.set_font("Helvetica", "B", 14)
+        pdf.cell(0, 8, _pdf_latin1(co.get("name") or "IFS Chemicals"), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Helvetica", size=8)
+        if (co.get("address") or "").strip():
+            pdf.cell(0, 5, _pdf_latin1(co["address"]), new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(
+            0, 5,
+            _pdf_latin1(f"NTN: {co.get('ntn') or '-'}  |  STRN: {co.get('strn') or '-'}"),
+            new_x="LMARGIN", new_y="NEXT",
+        )
+        pdf.ln(2)
+
+    status = str(inv.get("status") or "open").replace("_", " ").title()
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(0, 8, "PURCHASE ORDER", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", size=10)
+    pdf.cell(0, 6, _pdf_latin1(f"No: {inv.get('document_no') or ''}"), new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(
+        0, 6,
+        _pdf_latin1(
+            f"Date: {fmt_datetime(inv.get('order_date'), inv.get('created_at'))}   |   Status: {status}"
+        ),
+        new_x="LMARGIN", new_y="NEXT",
+    )
+    supplier = (inv.get("supplier_name") or "").strip() or "-"
+    code = (inv.get("supplier_code") or "").strip()
+    supplier_line = f"{code} - {supplier}" if code else supplier
+    pdf.cell(0, 6, _pdf_latin1(f"Supplier: {supplier_line}"), new_x="LMARGIN", new_y="NEXT")
+    if inv.get("delivery_date"):
+        pdf.cell(0, 6, _pdf_latin1(f"Delivery: {inv['delivery_date']}"), new_x="LMARGIN", new_y="NEXT")
+    if has_receipts:
+        pdf.set_font("Helvetica", "I", 9)
+        pdf.cell(
+            0, 5,
+            "Quantities below are pending (not yet received).",
+            new_x="LMARGIN", new_y="NEXT",
+        )
+    pdf.ln(2)
+
+    if not items:
+        pdf.set_font("Helvetica", size=10)
+        pdf.multi_cell(
+            0, 6, "All items on this purchase order have been received.",
+            new_x="LMARGIN", new_y="NEXT",
+        )
+    else:
+        epw = pdf.epw
+        headers = [("Product", 46, "L")]
+        headers.append(("Pending" if has_receipts else "Qty", 14, "R"))
+        if has_receipts:
+            headers.append(("Received", 16, "R"))
+        headers.append(("Unit", 12, "C"))
+        if total_wt > 0.0005:
+            headers.append(("Net Wt", 16, "R"))
+        headers.append(("Rate", 16, "R"))
+        if has_disc:
+            headers.append(("Disc %", 12, "R"))
+            headers.append(("Disc", 14, "R"))
+        headers.append(("Amount", 18, "R"))
+        weight_sum = sum(w for _, w, _ in headers) or 1
+        headers = [(label, epw * w / weight_sum, align) for label, w, align in headers]
+        _pdf_bordered_row(pdf, headers, bold=True, line_h=4.4)
+        for it in items:
+            row = [
+                (it["label"], headers[0][1], "L"),
+            ]
+            col = 1
+            row.append((f"{it['qty']:,.2f}", headers[col][1], "R"))
+            col += 1
+            if has_receipts:
+                row.append((f"{it['received']:,.2f}", headers[col][1], "R"))
+                col += 1
+            row.append((it["unit"] or "-", headers[col][1], "C"))
+            col += 1
+            if total_wt > 0.0005:
+                row.append((f"{it['net_weight']:,.3f}", headers[col][1], "R"))
+                col += 1
+            row.append((f"{it['rate']:,.4f}", headers[col][1], "R"))
+            col += 1
+            if has_disc:
+                row.append((
+                    f"{it['disc_pct']:,.2f}" if it["disc_pct"] > 0.005 else "-",
+                    headers[col][1], "R",
+                ))
+                col += 1
+                row.append((
+                    f"{it['disc_amt']:,.2f}" if it["disc_amt"] > 0.005 else "-",
+                    headers[col][1], "R",
+                ))
+                col += 1
+            row.append((f"{it['amount']:,.2f}", headers[col][1], "R"))
+            _pdf_bordered_row(pdf, row)
+
+    pdf.ln(3)
+    pdf.set_font("Helvetica", size=10)
+    pdf.cell(
+        0, 5,
+        _pdf_latin1(f"Subtotal: Rs. {float(inv.get('subtotal') or 0):,.2f}"),
+        new_x="LMARGIN", new_y="NEXT",
+    )
+    disc = float(inv.get("discount") or 0)
+    tax = float(inv.get("tax") or 0)
+    if disc > 0.005 or has_disc:
+        pdf.cell(0, 5, _pdf_latin1(f"Discount: Rs. {disc:,.2f}"), new_x="LMARGIN", new_y="NEXT")
+    if tax > 0.005:
+        pdf.cell(0, 5, _pdf_latin1(f"Tax: Rs. {tax:,.2f}"), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.cell(
+        0, 6,
+        _pdf_latin1(f"Total: Rs. {float(inv.get('total') or 0):,.2f}"),
+        new_x="LMARGIN", new_y="NEXT",
+    )
+    pdf.set_font("Helvetica", size=10)
+    if total_qty > 0.0005:
+        pdf.cell(0, 5, _pdf_latin1(f"Total Quantity: {total_qty:,.2f}"), new_x="LMARGIN", new_y="NEXT")
+    if total_wt > 0.0005:
+        pdf.cell(0, 5, _pdf_latin1(f"Total Item Weight: {total_wt:,.3f} kg"), new_x="LMARGIN", new_y="NEXT")
+    notes = (inv.get("notes") or "").strip()
+    if notes:
+        pdf.ln(1)
+        pdf.set_font("Helvetica", size=9)
+        pdf.multi_cell(0, 5, _pdf_latin1(f"Notes: {notes}"), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(3)
+    pdf.set_font("Helvetica", "I", 8)
+    pdf.multi_cell(
+        0, 4,
+        "This is a system-generated purchase order. It does not require any signature or stamp.",
+        new_x="LMARGIN", new_y="NEXT",
+    )
+    prep = resolve_preparer_name(document_preparer_user_id(inv))
+    if prep:
+        pdf.set_font("Helvetica", size=8)
+        pdf.ln(1)
+        pdf.cell(0, 5, _pdf_latin1(f"Prepared by: {prep}"), new_x="LMARGIN", new_y="NEXT")
     return bytes(pdf.output())
 
 
@@ -2977,6 +3209,11 @@ def document_print_toolbar(doc_type, doc_id, key_prefix="doc", vch_source=None, 
             doc_no = ((inv or {}).get("invoice_no") or (inv or {}).get("document_no") or "").strip()
             pdf_label = f"Sale Invoice {doc_no}".strip() if doc_no else "Sale Invoice"
             party_name = (inv or {}).get("customer_name") or ""
+        elif doc_type == "Purchase Order":
+            po = db.get_purchase_order(int(doc_id))
+            doc_no = ((po or {}).get("document_no") or "").strip()
+            pdf_label = f"Purchase Order {doc_no}".strip() if doc_no else "Purchase Order"
+            party_name = (po or {}).get("supplier_name") or ""
         elif doc_type == "Purchase Invoice":
             inv = db.get_purchase(int(doc_id)) if hasattr(db, "get_purchase") else None
             doc_no = ((inv or {}).get("invoice_no") or (inv or {}).get("document_no") or "").strip()
@@ -3013,6 +3250,8 @@ def document_print_toolbar(doc_type, doc_id, key_prefix="doc", vch_source=None, 
             pdf_bytes = sales_order_pdf_bytes(
                 doc_id, hide_rates=bool(hide_rates), include_company=include_hdr,
             )
+        elif doc_type == "Purchase Order" and not duplicate and not dual:
+            pdf_bytes = purchase_order_pdf_bytes(doc_id, include_company=include_hdr)
         elif doc_type in ("Sales Invoice", "Sales Tax Invoice") and not duplicate and not dual:
             pdf_bytes = sales_invoice_pdf_bytes(
                 doc_id,
