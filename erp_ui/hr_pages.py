@@ -899,8 +899,6 @@ def _render_single_employee_edit_pay(
                 )
                 keep_sel = _sep_stay_on_line(pid, line["id"])
                 if do_pay:
-                    if pmode_edit == "bank" and not bank_id_edit:
-                        raise ValueError("Select bank account.")
                     after = next(
                         (
                             x for x in (db.get_payroll_run(pid) or {}).get("lines") or []
@@ -908,12 +906,18 @@ def _render_single_employee_edit_pay(
                         ),
                         None,
                     )
-                    net_after = float((after or {}).get("net_salary") or 0)
-                    if net_after <= 0.009:
+                    kind = db.payroll_line_post_kind(after or {})
+                    if kind == "reject_negative":
                         raise ValueError(
-                            "Saved, but net is zero/negative — "
-                            "lower Advance/Loan recovery, then post again."
+                            "Saved, but net is negative — "
+                            "deductions are higher than salary. Lower Advance/Loan, then post again."
                         )
+                    if kind == "reject_empty":
+                        raise ValueError(
+                            "Saved, but there is no salary to post."
+                        )
+                    if kind == "pay" and pmode_edit == "bank" and not bank_id_edit:
+                        raise ValueError("Select bank account.")
                     res = db.post_and_pay_payroll_line(
                         int(line["id"]),
                         uid(),
@@ -923,13 +927,19 @@ def _render_single_employee_edit_pay(
                     )
                     st.session_state[print_edit_key] = int(line["id"])
                     _payroll_clear_edit_live_state(pid)
-                    ff.action_done(
-                        f"**{res['document_no']}** — "
-                        f"{res['employee']} saved & paid. "
-                        "Still on this pay desk — voucher ready below.",
-                        prefixes=form_prefixes,
-                        retain=keep_sel,
-                    )
+                    if res.get("recoveries_sealed"):
+                        done = (
+                            f"**{res['document_no']}** — "
+                            f"{res['employee']} saved and posted. "
+                            "Payable is 0, so no cash or bank voucher."
+                        )
+                    else:
+                        done = (
+                            f"**{res['document_no']}** — "
+                            f"{res['employee']} saved & paid. "
+                            "Still on this pay desk — voucher ready below."
+                        )
+                    ff.action_done(done, prefixes=form_prefixes, retain=keep_sel)
                 else:
                     _payroll_clear_edit_live_state(pid)
                     ff.action_done(
@@ -2036,7 +2046,8 @@ def _render_employee_cash_payments(pid, pr):
     lines = list(pr.get("lines") or [])
     unpaid_due = [
         l for l in lines
-        if l.get("paid_status") != "paid" and float(l.get("net_salary") or 0) > 0.009
+        if l.get("paid_status") != "paid"
+        and db.payroll_line_post_kind(l) in ("pay", "recovery")
     ]
     paid_n = sum(1 for l in lines if l.get("paid_status") == "paid")
     unpaid_n = len(unpaid_due)
@@ -2215,7 +2226,8 @@ def _render_employee_cash_payments(pid, pr):
         d_net = sum(float(l.get("net_salary") or 0) for l in dept_lines)
         d_unpaid = sum(
             1 for l in dept_lines
-            if l.get("paid_status") != "paid" and float(l.get("net_salary") or 0) > 0.009
+            if l.get("paid_status") != "paid"
+            and db.payroll_line_post_kind(l) in ("pay", "recovery")
         )
         with st.expander(
             f"{dept}  ·  {len(dept_lines)} staff  ·  Net {fmt(d_net)}  ·  Unpaid {d_unpaid}",
@@ -2254,18 +2266,28 @@ def _render_employee_cash_payments(pid, pr):
                                 st.error(str(e))
                     else:
                         a3.caption("🔒 Locked")
-                elif net > 0.009:
-                    label = "Pay & voucher" if pmode == "cash" else "Pay bank & voucher"
+                elif db.payroll_line_post_kind(line) in ("pay", "recovery"):
+                    kind = db.payroll_line_post_kind(line)
+                    if kind == "recovery":
+                        label = "Post payslip"
+                    else:
+                        label = "Pay & voucher" if pmode == "cash" else "Pay bank & voucher"
                     if a3.button(label, type="primary", key=f"pr_pay_{lid}"):
                         try:
-                            if pmode == "bank" and not bank_id:
+                            if kind == "pay" and pmode == "bank" and not bank_id:
                                 raise ValueError("Select bank account.")
                             res = db.pay_payroll_line(lid, uid(), pmode, str(pay_date), bank_id)
                             st.session_state[print_key] = lid
                             _payroll_clear_edit_live_state(pid)
-                            ff.action_done(
-                                f"**{res['document_no']}** paid — print voucher for signature."
-                            )
+                            if res.get("recoveries_sealed"):
+                                ff.action_done(
+                                    f"**{res['document_no']}** — {res['employee']} posted. "
+                                    "Payable is 0, so no cash or bank voucher."
+                                )
+                            else:
+                                ff.action_done(
+                                    f"**{res['document_no']}** paid — print voucher for signature."
+                                )
                         except Exception as e:
                             st.error(str(e))
                     show_adj = a4.checkbox(
@@ -3489,15 +3511,23 @@ def page_payroll():
                                 )
                                 label = f"{name} · {code}".strip(" ·")
                                 net_v = float(r.get("Net") or meta.get("net_salary") or 0)
+                                gross_v = float(r.get("Gross") or meta.get("gross_salary") or 0)
                                 is_paid = (
                                     bool(r.get("_paid"))
                                     or (meta.get("paid_status") or "") == "paid"
                                 )
+                                kind = db.payroll_line_post_kind({
+                                    "net_salary": net_v, "gross_salary": gross_v,
+                                })
                                 if is_paid:
                                     paid_opts[label] = lid
-                                elif net_v > 0.009:
+                                elif kind == "pay":
                                     unpaid_opts[f"{label}  —  {fmt(net_v)}"] = {
                                         "id": lid, "net": net_v, "name": name,
+                                    }
+                                elif kind == "recovery":
+                                    unpaid_opts[f"{label}  —  payable 0"] = {
+                                        "id": lid, "net": 0.0, "name": name, "recovery": True,
                                     }
 
                             n_paid = len(paid_opts)
@@ -3508,7 +3538,7 @@ def page_payroll():
                                     bool(r.get("_paid"))
                                     or ((line_meta.get(int(r["line_id"])) or {}).get("paid_status") or "") == "paid"
                                 )
-                                and float(r.get("Net") or 0) <= 0.009
+                                and float(r.get("Net") or 0) < -0.009
                             )
                             st.markdown(
                                 f"<div class='pr-desk'>"
@@ -3517,8 +3547,8 @@ def page_payroll():
                                 f"Ready to post: <b>{n_ready}</b> &nbsp;·&nbsp; "
                                 f"Already paid: <b>{n_paid}</b>"
                                 + (
-                                    f" &nbsp;·&nbsp; Negative / nil net: <b>{n_neg}</b> "
-                                    f"(adjust Advance/Loan — not payable)"
+                                    f" &nbsp;·&nbsp; Negative net: <b>{n_neg}</b> "
+                                    f"(deductions higher than salary)"
                                     if n_neg else ""
                                 )
                                 + f"</div></div>",
@@ -3538,9 +3568,13 @@ def page_payroll():
                                     unsafe_allow_html=True,
                                 )
                                 post_lbl = (
-                                    "Post cash voucher"
-                                    if pmode_edit == "cash"
-                                    else "Post bank voucher"
+                                    "Post payslip"
+                                    if sel.get("recovery")
+                                    else (
+                                        "Post cash voucher"
+                                        if pmode_edit == "cash"
+                                        else "Post bank voucher"
+                                    )
                                 )
                                 if d3.button(
                                     post_lbl,
@@ -3549,11 +3583,11 @@ def page_payroll():
                                     use_container_width=True,
                                 ):
                                     try:
-                                        if pmode_edit == "bank" and not bank_id_edit:
+                                        if not sel.get("recovery") and pmode_edit == "bank" and not bank_id_edit:
                                             raise ValueError("Select bank account.")
                                         # Persist live grid amounts first — desk shows grid Net,
                                         # but pay reads the database (unsaved Loan/Advance caused
-                                        # "Net salary is zero" while the dropdown showed a positive Net).
+                                        # a payable that did not match the sheet).
                                         row_live = recalc.loc[
                                             recalc["line_id"].astype(int) == int(sel["id"])
                                         ]
@@ -3562,28 +3596,30 @@ def page_payroll():
                                                 [_payroll_edit_row_payload(row_live.iloc[0])],
                                                 uid(),
                                             )
-                                        grid_net = float(sel.get("net") or 0)
-                                        if grid_net <= 0.009:
-                                            raise ValueError(
-                                                "Net salary is zero or negative — "
-                                                "lower Advance/Loan or skip this employee."
-                                            )
                                         res = db.post_and_pay_payroll_line(
                                             int(sel["id"]), uid(), pmode_edit,
                                             str(pay_date_edit), bank_id_edit,
                                         )
                                         st.session_state[print_edit_key] = int(sel["id"])
                                         _payroll_clear_edit_live_state(pid)
-                                        ff.action_done(
-                                            f"**{res['document_no']}** — "
-                                            f"{res['employee']} paid. "
-                                            "Voucher ready to print. "
-                                            "Other employees stay on this draft.",
-                                        )
+                                        if res.get("recoveries_sealed"):
+                                            ff.action_done(
+                                                f"**{res['document_no']}** — "
+                                                f"{res['employee']} posted. "
+                                                "Payable is 0 (salary taken by loan or advance). "
+                                                "No cash or bank voucher."
+                                            )
+                                        else:
+                                            ff.action_done(
+                                                f"**{res['document_no']}** — "
+                                                f"{res['employee']} paid. "
+                                                "Voucher ready to print. "
+                                                "Other employees stay on this draft.",
+                                            )
                                     except Exception as e:
                                         st.error(str(e))
                             else:
-                                st.caption("All staff in this department are paid (or net is zero).")
+                                st.caption("All staff in this department are paid, or have no salary to post.")
 
                             if paid_opts:
                                 if _is_admin():

@@ -3892,6 +3892,35 @@ def _undo_payroll_line_payment(conn, line_id, reverse_accrual=True):
         _undo_payroll_line_accrual(conn, line_id)
 
 
+def payroll_line_post_kind(row) -> str:
+    """How a payslip may be posted.
+
+    pay — net is payable, cash or bank voucher.
+    recovery — salary is fully deducted (payable 0); post the payslip, no cash.
+    reject_negative — deductions are higher than salary.
+    reject_empty — no salary and nothing to recover.
+    """
+    if not row:
+        return "reject_empty"
+    if "net_salary" in row:
+        net = float(row.get("net_salary") or 0)
+    else:
+        net = float(row.get("Net") or 0)
+    if "gross_salary" in row:
+        gross = float(row.get("gross_salary") or 0)
+    else:
+        gross = float(row.get("Gross") or 0)
+    net = round(net, 2)
+    gross = round(gross, 2)
+    if net < -0.009:
+        return "reject_negative"
+    if net > 0.009:
+        return "pay"
+    if gross > 0.009:
+        return "recovery"
+    return "reject_empty"
+
+
 def pay_payroll_line(line_id, user_id, payment_mode="cash", payment_date=None, bank_account_id=None):
     """Pay one employee — from draft (accrue + cash) or after month Post to GL.
 
@@ -3904,8 +3933,6 @@ def pay_payroll_line(line_id, user_id, payment_mode="cash", payment_date=None, b
     mode = (payment_mode or "cash").lower()
     if mode not in ("cash", "bank"):
         raise ValueError("Payment mode must be cash or bank.")
-    if mode == "bank" and not bank_account_id:
-        raise ValueError("Select a bank account for bank payment.")
 
     with db.get_connection() as conn:
         apply_hr(conn, db)
@@ -3929,16 +3956,21 @@ def pay_payroll_line(line_id, user_id, payment_mode="cash", payment_date=None, b
         if row.get("paid_status") == "paid":
             raise ValueError(f"Already paid ({row.get('payment_document_no') or '—'}).")
         amt = round(float(row.get("net_salary") or 0), 2)
-        rec_loan = round(float(row.get("loan_recovery") or 0), 2)
-        rec_adv = round(float(row.get("advance_recovery") or 0), 2)
         pay_date = str(payment_date or row.get("run_date") or now()[:10])
-        if amt <= 0.009:
-            if rec_loan <= 0.009 and rec_adv <= 0.009:
-                raise ValueError(
-                    "Net salary is zero or negative — nothing to pay. "
-                    "Save the sheet (or lower Advance/Loan) so Net is positive, then post again."
-                )
-            # Net nil but salary already took loan/advance — seal masters, no cash voucher.
+        kind = payroll_line_post_kind(row)
+        if kind == "reject_negative":
+            raise ValueError(
+                "Net salary is negative — deductions are higher than salary. "
+                "Lower the loan or advance, then post again."
+            )
+        if kind == "reject_empty":
+            raise ValueError(
+                "Net salary is zero — nothing to post. Enter the salary, then post again."
+            )
+        if kind == "recovery":
+            # Salary 25,000 and loan 25,000 → payable 0. Post the payslip
+            # (expense and loan recovery) and do not create a cash/bank voucher.
+            _post_payroll_line_accrual(conn, row, user_id)
             rec_doc = f"REC/{row['payroll_no']}/{row['emp_code']}"
             conn.execute(
                 """UPDATE payroll_lines SET paid_status='paid', paid_amount=0, paid_date=?,
@@ -3966,6 +3998,9 @@ def pay_payroll_line(line_id, user_id, payment_mode="cash", payment_date=None, b
         if not whole_posted:
             # One-employee Post & voucher from Edit Lines / Pay Desk (draft)
             _post_payroll_line_accrual(conn, row, user_id)
+
+        if mode == "bank" and not bank_account_id:
+            raise ValueError("Select a bank account for bank payment.")
 
         label = f"Salary {row['payroll_no']} — {row['employee_name']} ({row['emp_code']})"
         ref = f"{row['payroll_no']}/{row['emp_code']}"
@@ -4081,9 +4116,13 @@ def pay_payroll(payroll_id, user_id, payment_mode="cash", payment_date=None, ban
             r[0] for r in conn.execute(
                 """SELECT id FROM payroll_lines
                    WHERE payroll_id=? AND COALESCE(paid_status,'unpaid')!='paid'
-                     AND (COALESCE(net_salary,0)>0.009
-                          OR COALESCE(loan_recovery,0)>0.009
-                          OR COALESCE(advance_recovery,0)>0.009)""",
+                     AND (
+                       COALESCE(net_salary,0)>0.009
+                       OR (
+                         ABS(COALESCE(net_salary,0))<=0.009
+                         AND COALESCE(gross_salary,0)>0.009
+                       )
+                     )""",
                 (payroll_id,),
             ).fetchall()
         ]
