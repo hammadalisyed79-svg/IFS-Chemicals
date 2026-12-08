@@ -4661,9 +4661,15 @@ def _party_cash_bank_receipt_rows(conn, party_kind, party_id, from_date=None, to
         ("Cash", "cash_receipts", "receipt_date"),
         ("Bank", "bank_receipts", "receipt_date"),
     ):
+        bank_sel = "NULL AS bank_name"
+        bank_join = ""
+        if mode == "Bank":
+            bank_sel = "ba.name AS bank_name"
+            bank_join = " LEFT JOIN chart_of_accounts ba ON ba.id = account_id"
         q = f"""
-            SELECT {date_col} AS dt, document_no AS ref, amount, description, ? AS mode
-            FROM {tbl}
+            SELECT {date_col} AS dt, document_no AS ref, amount, description, reference_no,
+                   {bank_sel}, ? AS mode
+            FROM {tbl}{bank_join}
             WHERE party_type=? AND party_id=?
         """
         params = [mode, party_kind, party_id]
@@ -4679,10 +4685,17 @@ def _party_cash_bank_receipt_rows(conn, party_kind, party_id, from_date=None, to
                 continue
             seen.add(key)
             rows.append(row_to_dict(r))
+        bank_join_t = ""
+        bank_sel_t = "NULL AS bank_name"
+        if mode == "Bank":
+            bank_sel_t = "ba.name AS bank_name"
+            bank_join_t = " LEFT JOIN chart_of_accounts ba ON ba.id = t.account_id"
         q2 = f"""
-            SELECT t.{date_col} AS dt, t.document_no AS ref, t.amount, t.description, ? AS mode
+            SELECT t.{date_col} AS dt, t.document_no AS ref, t.amount, t.description, t.reference_no,
+                   {bank_sel_t}, ? AS mode
             FROM {tbl} t
             JOIN chart_of_accounts a ON a.id = t.party_id
+            {bank_join_t}
             JOIN {master} p ON p.id=? AND TRIM(COALESCE(p.code,''))=TRIM(COALESCE(a.code,''))
             WHERE t.party_type='account'
         """
@@ -4711,9 +4724,15 @@ def _party_cash_bank_payment_rows(conn, party_kind, party_id, from_date=None, to
         ("Cash", "cash_payments", "payment_date"),
         ("Bank", "bank_payments", "payment_date"),
     ):
+        bank_sel = "NULL AS bank_name"
+        bank_join = ""
+        if mode == "Bank":
+            bank_sel = "ba.name AS bank_name"
+            bank_join = " LEFT JOIN chart_of_accounts ba ON ba.id = account_id"
         q = f"""
-            SELECT {date_col} AS dt, document_no AS ref, amount, description, ? AS mode
-            FROM {tbl}
+            SELECT {date_col} AS dt, document_no AS ref, amount, description, reference_no,
+                   {bank_sel}, ? AS mode
+            FROM {tbl}{bank_join}
             WHERE party_type=? AND party_id=?
         """
         params = [mode, party_kind, party_id]
@@ -4729,10 +4748,17 @@ def _party_cash_bank_payment_rows(conn, party_kind, party_id, from_date=None, to
                 continue
             seen.add(key)
             rows.append(row_to_dict(r))
+        bank_join_t = ""
+        bank_sel_t = "NULL AS bank_name"
+        if mode == "Bank":
+            bank_sel_t = "ba.name AS bank_name"
+            bank_join_t = " LEFT JOIN chart_of_accounts ba ON ba.id = t.account_id"
         q2 = f"""
-            SELECT t.{date_col} AS dt, t.document_no AS ref, t.amount, t.description, ? AS mode
+            SELECT t.{date_col} AS dt, t.document_no AS ref, t.amount, t.description, t.reference_no,
+                   {bank_sel_t}, ? AS mode
             FROM {tbl} t
             JOIN chart_of_accounts a ON a.id = t.party_id
+            {bank_join_t}
             JOIN {master} p ON p.id=? AND TRIM(COALESCE(p.code,''))=TRIM(COALESCE(a.code,''))
             WHERE t.party_type='account'
         """
@@ -4905,44 +4931,46 @@ def _collect_customer_summary_movements(
 ):
     """Voucher lines for customer summary ledger (no opening row)."""
     entries = []
-    q = "SELECT invoice_date AS dt, document_no AS ref, total, paid_amount FROM sales_invoices WHERE customer_id=? AND status='approved'"
+    slip_sel, slip_join = _weight_slip_join(conn, "sales_invoices", "s")
+    q = f"""SELECT s.invoice_date AS dt, s.document_no AS ref, s.total, s.paid_amount{slip_sel}
+            FROM sales_invoices s{slip_join} WHERE s.customer_id=? AND s.status='approved'"""
     params = [customer_id]
     if from_date:
-        q += " AND invoice_date>=?"
+        q += " AND s.invoice_date>=?"
         params.append(from_date)
     if to_date:
-        q += " AND invoice_date<=?"
+        q += " AND s.invoice_date<=?"
         params.append(to_date)
     for r in conn.execute(q, params).fetchall():
+        desc = _append_ledger_note("Sale Invoice", f"Slip {r['weight_slip_no']}" if (r["weight_slip_no"] or "").strip() else "")
         entries.append({
-            "date": r["dt"], "ref": r["ref"], "description": "Sale Invoice",
+            "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": float(r["total"] or 0), "credit": float(r["paid_amount"] or 0),
         })
-    q2 = "SELECT return_date AS dt, document_no AS ref, total FROM sales_returns WHERE customer_id=?"
+    slip_sel, slip_join = _weight_slip_join(conn, "sales_returns", "sr")
+    q2 = f"""SELECT sr.return_date AS dt, sr.document_no AS ref, sr.total{slip_sel}
+             FROM sales_returns sr{slip_join} WHERE sr.customer_id=?"""
     params2 = [customer_id]
     if from_date:
-        q2 += " AND return_date>=?"
+        q2 += " AND sr.return_date>=?"
         params2.append(from_date)
     if to_date:
-        q2 += " AND return_date<=?"
+        q2 += " AND sr.return_date<=?"
         params2.append(to_date)
     for r in conn.execute(q2, params2).fetchall():
+        desc = _append_ledger_note("Sale Return", f"Slip {r['weight_slip_no']}" if (r["weight_slip_no"] or "").strip() else "")
         entries.append({
-            "date": r["dt"], "ref": r["ref"], "description": "Sale Return",
+            "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": 0, "credit": float(r["total"] or 0),
         })
     for r in _party_cash_bank_receipt_rows(conn, "customer", customer_id, from_date, to_date):
-        desc = r["description"] or "Customer Receipt"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Customer Receipt")
         entries.append({
             "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": 0, "credit": float(r["amount"] or 0),
         })
     for r in _party_cash_bank_payment_rows(conn, "customer", customer_id, from_date, to_date):
-        desc = r["description"] or "Customer Payment"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Customer Payment")
         entries.append({
             "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": float(r["amount"] or 0), "credit": 0,
@@ -4960,44 +4988,46 @@ def _collect_supplier_summary_movements(
 ):
     """Voucher lines for supplier summary ledger (no opening row)."""
     entries = []
-    q = "SELECT invoice_date AS dt, document_no AS ref, total, paid_amount FROM purchase_invoices WHERE supplier_id=? AND status='approved'"
+    slip_sel, slip_join = _weight_slip_join(conn, "purchase_invoices", "pi")
+    q = f"""SELECT pi.invoice_date AS dt, pi.document_no AS ref, pi.total, pi.paid_amount{slip_sel}
+            FROM purchase_invoices pi{slip_join} WHERE pi.supplier_id=? AND pi.status='approved'"""
     params = [supplier_id]
     if from_date:
-        q += " AND invoice_date>=?"
+        q += " AND pi.invoice_date>=?"
         params.append(from_date)
     if to_date:
-        q += " AND invoice_date<=?"
+        q += " AND pi.invoice_date<=?"
         params.append(to_date)
     for r in conn.execute(q, params).fetchall():
+        desc = _append_ledger_note("Purchase Invoice", f"Slip {r['weight_slip_no']}" if (r["weight_slip_no"] or "").strip() else "")
         entries.append({
-            "date": r["dt"], "ref": r["ref"], "description": "Purchase Invoice",
+            "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": float(r["paid_amount"] or 0), "credit": float(r["total"] or 0),
         })
-    q2 = "SELECT return_date AS dt, document_no AS ref, total FROM purchase_returns WHERE supplier_id=?"
+    slip_sel, slip_join = _weight_slip_join(conn, "purchase_returns", "pr")
+    q2 = f"""SELECT pr.return_date AS dt, pr.document_no AS ref, pr.total{slip_sel}
+             FROM purchase_returns pr{slip_join} WHERE pr.supplier_id=?"""
     params2 = [supplier_id]
     if from_date:
-        q2 += " AND return_date>=?"
+        q2 += " AND pr.return_date>=?"
         params2.append(from_date)
     if to_date:
-        q2 += " AND return_date<=?"
+        q2 += " AND pr.return_date<=?"
         params2.append(to_date)
     for r in conn.execute(q2, params2).fetchall():
+        desc = _append_ledger_note("Purchase Return", f"Slip {r['weight_slip_no']}" if (r["weight_slip_no"] or "").strip() else "")
         entries.append({
-            "date": r["dt"], "ref": r["ref"], "description": "Purchase Return",
+            "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": float(r["total"] or 0), "credit": 0,
         })
     for r in _party_cash_bank_payment_rows(conn, "supplier", supplier_id, from_date, to_date):
-        desc = r["description"] or "Supplier Payment"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Supplier Payment")
         entries.append({
             "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": float(r["amount"] or 0), "credit": 0,
         })
     for r in _party_cash_bank_receipt_rows(conn, "supplier", supplier_id, from_date, to_date):
-        desc = r["description"] or "Supplier Receipt"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Supplier Receipt")
         entries.append({
             "date": r["dt"], "ref": r["ref"], "description": desc,
             "debit": 0, "credit": float(r["amount"] or 0),
@@ -6143,6 +6173,65 @@ def get_supplier_ledger_detailed(supplier_id, from_date=None, to_date=None, incl
         return party, out
 
 
+def _weight_slip_join(conn, table: str, alias: str) -> tuple[str, str]:
+    """(select fragment with leading comma, join fragment) for a document's weighbridge slip."""
+    if not _table_exists(conn, "weight_slips"):
+        return ", NULL AS weight_slip_no", ""
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if "weight_slip_id" not in cols:
+        return ", NULL AS weight_slip_no", ""
+    return (
+        ", ws.document_no AS weight_slip_no",
+        f" LEFT JOIN weight_slips ws ON ws.id = {alias}.weight_slip_id",
+    )
+
+
+def _append_ledger_note(text, note) -> str:
+    """Add a tracking note once. Skips when that exact note is already in the line."""
+    note = (note or "").strip()
+    base = (text or "").strip()
+    if not note:
+        return base
+    if note.lower() in base.lower():
+        return base
+    return f"{base} — {note}" if base else note
+
+
+def _tracking_ref_note(reference_no, description, document_no) -> str:
+    """Cheque / TID / slip from the voucher reference, when the narration does not already say it."""
+    ref = (reference_no or "").strip()
+    if not ref:
+        return ""
+    blob = f"{description or ''} {document_no or ''}"
+    if ref.lower() in blob.lower():
+        return ""
+    up = ref.upper()
+    if any(up.startswith(p) for p in (
+        "BRV-", "BPV-", "CRV-", "CPV-", "CR-", "CP-", "BR-", "BP-", "JV-", "JVR-", "PAY-",
+    )):
+        return ""
+    low = ref.lower()
+    if any(k in low for k in (
+        "bank", "chq", "cheq", "cheque", "slip", "tid", "ibft", "rtgs",
+        "hbl", "bahl", "ubl", "mcb", "meezan", "alfalah", "faysal", "habib",
+    )):
+        return ref
+    return f"Slip {ref}"
+
+
+def _cash_bank_ledger_narration(row, fallback="") -> str:
+    """Party-ledger text: voucher description, slip/cheque reference, and bank account when known."""
+    desc = (row.get("description") or "").strip() or (fallback or "")
+    mode = (row.get("mode") or "").strip()
+    text = f"{desc} ({mode})" if mode else desc
+    text = _append_ledger_note(text, _tracking_ref_note(row.get("reference_no"), text, row.get("ref")))
+    if mode.lower() == "bank":
+        bank = (row.get("bank_name") or "").strip()
+        if bank:
+            text = _append_ledger_note(text, f"Bank: {bank}")
+    return text
+
+
 def _ledger_dispatch_bits(notes=None, vehicle_no=None, dispatch_remarks=None, driver_name=None):
     """Extra particulars for detailed ledger headers (destination, vehicle, rent note)."""
     bits = []
@@ -6192,17 +6281,18 @@ def _ledger_item_narration(product_code, product_name, unit=None):
 
 def _append_customer_invoice_detail(conn, events, customer_id, from_date, to_date):
     seq = len(events)
-    q = """SELECT id, invoice_date, document_no, subtotal, discount, tax, total, paid_amount,
-                  notes, vehicle_no, driver_name, dispatch_remarks
-           FROM sales_invoices WHERE customer_id=? AND status='approved'"""
+    slip_sel, slip_join = _weight_slip_join(conn, "sales_invoices", "s")
+    q = f"""SELECT s.id, s.invoice_date, s.document_no, s.subtotal, s.discount, s.tax, s.total, s.paid_amount,
+                  s.notes, s.vehicle_no, s.driver_name, s.dispatch_remarks{slip_sel}
+           FROM sales_invoices s{slip_join} WHERE s.customer_id=? AND s.status='approved'"""
     params = [customer_id]
     if from_date:
-        q += " AND invoice_date>=?"
+        q += " AND s.invoice_date>=?"
         params.append(from_date)
     if to_date:
-        q += " AND invoice_date<=?"
+        q += " AND s.invoice_date<=?"
         params.append(to_date)
-    q += " ORDER BY invoice_date, document_no"
+    q += " ORDER BY s.invoice_date, s.document_no"
     for inv in conn.execute(q, params).fetchall():
         inv = row_to_dict(inv)
         doc = inv["document_no"]
@@ -6214,6 +6304,9 @@ def _append_customer_invoice_detail(conn, events, customer_id, from_date, to_dat
             inv.get("notes"), inv.get("vehicle_no"),
             inv.get("dispatch_remarks"), inv.get("driver_name"),
         )
+        slip = (inv.get("weight_slip_no") or "").strip()
+        if slip:
+            extras.append(f"Slip {slip}")
         header = f"Credit Sale Vide Invoice No {doc}"
         if extras:
             header = f"{header} — {' | '.join(extras)}"
@@ -6253,22 +6346,27 @@ def _append_customer_invoice_detail(conn, events, customer_id, from_date, to_dat
             ))
             seq += 1
 
-    q2 = """SELECT id, return_date, document_no, total FROM sales_returns WHERE customer_id=?"""
+    slip_sel, slip_join = _weight_slip_join(conn, "sales_returns", "sr")
+    q2 = f"""SELECT sr.id, sr.return_date, sr.document_no, sr.total{slip_sel}
+             FROM sales_returns sr{slip_join} WHERE sr.customer_id=?"""
     params2 = [customer_id]
     if from_date:
-        q2 += " AND return_date>=?"
+        q2 += " AND sr.return_date>=?"
         params2.append(from_date)
     if to_date:
-        q2 += " AND return_date<=?"
+        q2 += " AND sr.return_date<=?"
         params2.append(to_date)
-    q2 += " ORDER BY return_date, document_no"
+    q2 += " ORDER BY sr.return_date, sr.document_no"
     for ret in conn.execute(q2, params2).fetchall():
         ret = row_to_dict(ret)
         doc = ret["document_no"]
         net = float(ret.get("total") or 0)
+        slip = (ret.get("weight_slip_no") or "").strip()
+        sr_narr = f"Sale Return Vide No {doc}"
+        if slip:
+            sr_narr = f"{sr_narr} — Slip {slip}"
         events.append(_dledger_row(
-            ret["return_date"], "SR", doc,
-            f"Sale Return Vide No {doc}",
+            ret["return_date"], "SR", doc, sr_narr,
             credit=net, balance_line=True, sort_seq=seq, group=1,
         ))
         seq += 1
@@ -6297,17 +6395,19 @@ def _append_supplier_invoice_detail(conn, events, supplier_id, from_date, to_dat
     # notes/vehicle columns may be absent on older DBs — select safely
     pi_cols = {r[1] for r in conn.execute("PRAGMA table_info(purchase_invoices)").fetchall()}
     extra_cols = [c for c in ("notes", "vehicle_no", "driver_name", "dispatch_remarks") if c in pi_cols]
-    extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
-    q = f"""SELECT id, invoice_date, document_no, subtotal, discount, tax, total, paid_amount{extra_sql}
-           FROM purchase_invoices WHERE supplier_id=? AND status='approved'"""
+    extra_sql = (", " + ", ".join(f"pi.{c}" for c in extra_cols)) if extra_cols else ""
+    slip_sel, slip_join = _weight_slip_join(conn, "purchase_invoices", "pi")
+    q = f"""SELECT pi.id, pi.invoice_date, pi.document_no, pi.subtotal, pi.discount, pi.tax,
+                  pi.total, pi.paid_amount{extra_sql}{slip_sel}
+           FROM purchase_invoices pi{slip_join} WHERE pi.supplier_id=? AND pi.status='approved'"""
     params = [supplier_id]
     if from_date:
-        q += " AND invoice_date>=?"
+        q += " AND pi.invoice_date>=?"
         params.append(from_date)
     if to_date:
-        q += " AND invoice_date<=?"
+        q += " AND pi.invoice_date<=?"
         params.append(to_date)
-    q += " ORDER BY invoice_date, document_no"
+    q += " ORDER BY pi.invoice_date, pi.document_no"
     for inv in conn.execute(q, params).fetchall():
         inv = row_to_dict(inv)
         doc = inv["document_no"]
@@ -6318,6 +6418,9 @@ def _append_supplier_invoice_detail(conn, events, supplier_id, from_date, to_dat
             inv.get("notes"), inv.get("vehicle_no"),
             inv.get("dispatch_remarks"), inv.get("driver_name"),
         )
+        slip = (inv.get("weight_slip_no") or "").strip()
+        if slip:
+            extras.append(f"Slip {slip}")
         header = f"Credit Purchase Vide Invoice No {doc}"
         if extras:
             header = f"{header} — {' | '.join(extras)}"
@@ -6357,22 +6460,27 @@ def _append_supplier_invoice_detail(conn, events, supplier_id, from_date, to_dat
             ))
             seq += 1
 
-    q2 = """SELECT id, return_date, document_no, total FROM purchase_returns WHERE supplier_id=?"""
+    slip_sel, slip_join = _weight_slip_join(conn, "purchase_returns", "pr")
+    q2 = f"""SELECT pr.id, pr.return_date, pr.document_no, pr.total{slip_sel}
+             FROM purchase_returns pr{slip_join} WHERE pr.supplier_id=?"""
     params2 = [supplier_id]
     if from_date:
-        q2 += " AND return_date>=?"
+        q2 += " AND pr.return_date>=?"
         params2.append(from_date)
     if to_date:
-        q2 += " AND return_date<=?"
+        q2 += " AND pr.return_date<=?"
         params2.append(to_date)
-    q2 += " ORDER BY return_date, document_no"
+    q2 += " ORDER BY pr.return_date, pr.document_no"
     for ret in conn.execute(q2, params2).fetchall():
         ret = row_to_dict(ret)
         doc = ret["document_no"]
         net = float(ret.get("total") or 0)
+        slip = (ret.get("weight_slip_no") or "").strip()
+        pr_narr = f"Purchase Return Vide No {doc}"
+        if slip:
+            pr_narr = f"{pr_narr} — Slip {slip}"
         events.append(_dledger_row(
-            ret["return_date"], "PR", doc,
-            f"Purchase Return Vide No {doc}",
+            ret["return_date"], "PR", doc, pr_narr,
             debit=net, balance_line=True, sort_seq=seq, group=1,
         ))
         seq += 1
@@ -6401,9 +6509,7 @@ def _append_customer_other_ledger(
 ):
     seq = seq_start
     for r in _party_cash_bank_receipt_rows(conn, "customer", customer_id, from_date, to_date):
-        desc = r.get("description") or "Customer Receipt"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Customer Receipt")
         typ = "BRV" if (r.get("mode") or "").strip().lower() == "bank" else "CRV"
         events.append(_dledger_row(
             r["dt"], typ, r["ref"], desc,
@@ -6411,9 +6517,7 @@ def _append_customer_other_ledger(
         ))
         seq += 1
     for r in _party_cash_bank_payment_rows(conn, "customer", customer_id, from_date, to_date):
-        desc = r.get("description") or "Customer Payment"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Customer Payment")
         typ = "BPV" if (r.get("mode") or "").strip().lower() == "bank" else "CPV"
         events.append(_dledger_row(
             r["dt"], typ, r["ref"], desc,
@@ -6461,9 +6565,7 @@ def _append_supplier_other_ledger(
 ):
     seq = seq_start
     for r in _party_cash_bank_payment_rows(conn, "supplier", supplier_id, from_date, to_date):
-        desc = r.get("description") or "Supplier Payment"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Supplier Payment")
         typ = "BPV" if (r.get("mode") or "").strip().lower() == "bank" else "CPV"
         events.append(_dledger_row(
             r["dt"], typ, r["ref"], desc,
@@ -6471,9 +6573,7 @@ def _append_supplier_other_ledger(
         ))
         seq += 1
     for r in _party_cash_bank_receipt_rows(conn, "supplier", supplier_id, from_date, to_date):
-        desc = r.get("description") or "Supplier Receipt"
-        if r.get("mode"):
-            desc = f"{desc} ({r['mode']})"
+        desc = _cash_bank_ledger_narration(r, "Supplier Receipt")
         typ = "BRV" if (r.get("mode") or "").strip().lower() == "bank" else "CRV"
         events.append(_dledger_row(
             r["dt"], typ, r["ref"], desc,
