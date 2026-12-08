@@ -1,5 +1,5 @@
 """Party ledger narration keeps a slip number and the bank account when they exist."""
-from database import _cash_bank_ledger_narration, _append_ledger_note
+from database import _cash_bank_ledger_narration, _append_ledger_note, _party_transfer_narration
 
 
 def test_bank_voucher_adds_slip_and_bank_when_missing_from_text():
@@ -51,6 +51,22 @@ def test_internal_voucher_number_is_not_labeled_as_a_slip():
     assert "BRV-115681" not in text.split("—")[-1] or "Slip" not in text
     assert "Slip BRV-115681" not in text
     assert "Bank: BANK AL HABIB LTD A/C NO. 27227" in text
+
+
+def test_setoff_ledger_uses_the_voucher_narration():
+    text = _party_transfer_narration(
+        "Party Set-off with 200146 - BB CHAMPACK",
+        "Set-off: 100753 - YOUNAS ENTERPRISES KARACHI / 200146 - BB CHAMPACK — STAN#554702 NBP",
+    )
+    assert "STAN#554702 NBP" in text
+    assert "YOUNAS ENTERPRISES KARACHI" in text
+    assert text.startswith("Set-off:")
+
+
+def test_setoff_without_voucher_text_keeps_the_short_label():
+    assert _party_transfer_narration(
+        "Party Set-off with 200146 - BB CHAMPACK", "", "S.NO 99",
+    ) == "Party Set-off with 200146 - BB CHAMPACK — S.NO 99"
 
 
 def test_invoice_slip_note_is_added_once():

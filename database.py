@@ -3956,9 +3956,19 @@ def _counter_party(r, party_type, party_id):
     return r["from_party_type"], r["from_party_id"]
 
 
+def _party_transfer_narration(short_label, description, reference_no="") -> str:
+    """Ledger text for a set-off: the voucher narration, including slip and bank."""
+    extra = (description or "").strip()
+    desc = extra or (short_label or "").strip()
+    ref = (reference_no or "").strip()
+    if ref and ref.lower() not in desc.lower():
+        desc = f"{desc} — {ref}" if desc else ref
+    return desc
+
+
 def _party_transfer_ledger_rows(conn, party_type, party_id, from_date=None, to_date=None):
     """Ledger lines from party_transfers for customer or supplier sub-ledger."""
-    q = """SELECT transfer_date, document_no, amount, description, transfer_type,
+    q = """SELECT transfer_date, document_no, amount, description, reference_no, transfer_type,
                   from_party_type, from_party_id, to_party_type, to_party_id
            FROM party_transfers
            WHERE ((from_party_type=? AND from_party_id=?) OR (to_party_type=? AND to_party_id=?))"""
@@ -4010,9 +4020,7 @@ def _party_transfer_ledger_rows(conn, party_type, party_id, from_date=None, to_d
                 desc = f"Party Transfer from {cp_label}"
             else:
                 continue
-        extra = (r.get("description") or "").strip()
-        if extra and cp_label not in extra:
-            desc = f"{desc} — {extra}"
+        desc = _party_transfer_narration(desc, r.get("description"), r.get("reference_no"))
         rows.append({
             "date": r["transfer_date"],
             "ref": r["document_no"],
